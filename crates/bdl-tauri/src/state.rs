@@ -1,3 +1,4 @@
+use bdl_core::public_error::ErrorCode;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -9,6 +10,7 @@ use bdl_core::account::{
     AccountLibraryFolderKind, AccountLibraryPage, AccountSummary, ImportedCookie,
     account_library_page, verify_cookie_session,
 };
+use bdl_core::error::IoResultExt;
 use bdl_core::fetcher::{BandwidthLimiter, FetchCancelToken};
 use bdl_core::ids::PartId;
 use bdl_core::input::{ClassifiedInput, classify_input};
@@ -44,7 +46,7 @@ use crate::mobile_storage::MobileStorage;
 use crate::parse_session::{PartHydrationRequest, find_part};
 use crate::parse_session::{
     append_source_page, cheese_season_id, collection_ids, favorite_media_id, next_page_request,
-    series_ids, should_expand_initial_source, uploader_mid,
+    series_ids, uploader_mid,
 };
 #[cfg(test)]
 use crate::parse_session::{
@@ -83,6 +85,7 @@ pub struct AppState {
     queue_worker_active: AtomicBool,
     last_queue_start: Mutex<Option<Instant>>,
     queue_changed: Notify,
+    queue_revision: AtomicU64,
     pub(crate) queue_cancellations: Mutex<HashMap<String, FetchCancelToken>>,
     pub(crate) removals: Mutex<HashSet<String>>,
     pub(crate) removal_previews: Mutex<crate::file_removal::PreviewStore>,
@@ -92,6 +95,7 @@ pub struct AppState {
     mobile_storage: MobileStorage,
     media_mux: MediaMuxBackend,
     task_execution: TaskExecutionBackend,
+    _queue_owner: fs::File,
 }
 
 #[derive(serde::Serialize)]
@@ -203,6 +207,7 @@ impl AppState {
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or(default_data_dir);
+        let queue_owner = lock_queue_directory(&data_dir)?;
         let mut storage = TaskStorage::open(data_dir.join("tasks.sqlite"))?;
         let mut queue = storage.load_tasks()?;
         let startup_recovery = prepare_startup_recovery(&mut queue, settings.startup_auto_recovery);
@@ -244,6 +249,7 @@ impl AppState {
             queue_worker_active: AtomicBool::new(false),
             last_queue_start: Mutex::new(None),
             queue_changed: Notify::new(),
+            queue_revision: AtomicU64::new(0),
             queue_cancellations: Mutex::new(HashMap::new()),
             removals: Default::default(),
             removal_previews: Default::default(),
@@ -253,6 +259,7 @@ impl AppState {
             mobile_storage,
             media_mux,
             task_execution,
+            _queue_owner: queue_owner,
         })
     }
 
@@ -276,7 +283,7 @@ impl AppState {
         let tree = self
             .parse_pacer
             .run_retry(
-                self.settings()?.parse_rules,
+                None,
                 crate::parse_pacing::CooldownBehavior::Report,
                 || {
                     let classified = classified.clone();
@@ -367,16 +374,7 @@ impl AppState {
                         Ok(tree)
                     }
                 },
-                |tree| {
-                    usize::from(matches!(
-                        tree.source.kind,
-                        SourceKind::Favorite
-                            | SourceKind::Uploader
-                            | SourceKind::Collection
-                            | SourceKind::Series
-                            | SourceKind::Cheese
-                    ))
-                },
+                |tree| tree.groups.iter().any(|group| group.page.is_some()),
                 |_| {},
             )
             .await?;
@@ -403,46 +401,79 @@ impl AppState {
         fetch_streams: bool,
         expand_video_collection: bool,
     ) -> BdlResult<NormalizedSourceTree> {
-        let tree = self
+        self
             .parse_source_with_options(input, fetch_streams, expand_video_collection)
             .await
             .map_err(|error| error.with_context(format!(
                 "[stage=parse_source] request_id={} input={} fetch_streams={fetch_streams} expand_video_collection={expand_video_collection}",
                 uuid::Uuid::new_v4(), bdl_core::account::redact_sensitive(input)
-            )))?;
-        if should_expand_initial_source(tree.source.kind, tree.source.has_more) {
-            self.load_all(tree, None, &uuid::Uuid::new_v4().to_string())
-                .await
-        } else {
-            Ok(tree)
-        }
+            )))
     }
 
     pub fn enqueue_tasks_with_duplicate_policy(
         &self,
-        mut tasks: Vec<DownloadTask>,
+        tasks: Vec<DownloadTask>,
         policy: DuplicateTaskPolicy,
         naming_strategy: DuplicateNamingStrategy,
     ) -> BdlResult<DuplicateTaskEnqueueResult> {
+        self.enqueue_tasks(tasks, policy, naming_strategy, |queue, _| {
+            self.persist_queue_edit(queue)
+        })
+    }
+
+    pub(crate) fn enqueue_prepared_tasks(
+        &self,
+        tasks: Vec<DownloadTask>,
+        policy: DuplicateTaskPolicy,
+        naming_strategy: DuplicateNamingStrategy,
+        job_id: &str,
+        record: impl FnOnce(&DuplicateTaskEnqueueResult) -> BdlResult<(&'static str, serde_json::Value)>,
+    ) -> BdlResult<DuplicateTaskEnqueueResult> {
+        self.enqueue_tasks(tasks, policy, naming_strategy, |queue, result| {
+            let (status, serialized) = record(result)?;
+            self.storage
+                .lock()
+                .map_err(|_| state_poisoned("storage"))?
+                .apply_queue_preparation(
+                    &queue.current,
+                    &queue.next,
+                    job_id,
+                    status,
+                    &serialized,
+                )?;
+            if *queue.current != queue.next {
+                self.install_queue_edit(queue);
+            }
+            Ok(())
+        })
+    }
+
+    fn enqueue_tasks(
+        &self,
+        mut tasks: Vec<DownloadTask>,
+        policy: DuplicateTaskPolicy,
+        naming_strategy: DuplicateNamingStrategy,
+        persist: impl FnOnce(&mut QueueEdit<'_>, &DuplicateTaskEnqueueResult) -> BdlResult<()>,
+    ) -> BdlResult<DuplicateTaskEnqueueResult> {
         let mut queue = self.queue_edit()?;
         if self.file_cleanup_active.load(Ordering::SeqCst) {
-            return Err(BdlError::Planning {
-                message: "正在清理文件，请稍后创建任务。".into(),
-            });
+            return Err(BdlError::classified(
+                ErrorCode::QueueCleanupInProgress,
+                "正在清理文件，请稍后创建任务。",
+            ));
         }
-        let removed_existing_duplicates = dedupe_tasks_by_id(&mut queue);
+        dedupe_tasks_by_id(&mut queue);
         let duplicates = duplicate_task_matches(&tasks, &queue);
 
         if policy == DuplicateTaskPolicy::Ask && !duplicates.is_empty() {
-            if removed_existing_duplicates {
-                self.persist_queue_edit(&mut queue)?;
-            }
-            return Ok(DuplicateTaskEnqueueResult {
+            let outcome = DuplicateTaskEnqueueResult {
                 inserted: Vec::new(),
                 duplicates,
                 requires_confirmation: true,
                 skipped_existing: 0,
-            });
+            };
+            persist(&mut queue, &outcome)?;
+            return Ok(outcome);
         }
 
         match policy {
@@ -481,15 +512,14 @@ impl AppState {
         };
         let skipped_existing = planned_count - tasks.len();
         let inserted = append_new_tasks(&mut queue, tasks);
-        if removed_existing_duplicates || !inserted.is_empty() {
-            self.persist_queue_edit(&mut queue)?;
-        }
-        Ok(DuplicateTaskEnqueueResult {
+        let outcome = DuplicateTaskEnqueueResult {
             inserted,
             duplicates,
             requires_confirmation: false,
             skipped_existing,
-        })
+        };
+        persist(&mut queue, &outcome)?;
+        Ok(outcome)
     }
 
     pub fn try_start_queue_worker(&self) -> bool {
@@ -502,6 +532,10 @@ impl AppState {
 
     pub fn notify_queue_changed(&self) {
         self.queue_changed.notify_one();
+    }
+
+    pub(crate) fn queue_revision(&self) -> u64 {
+        self.queue_revision.load(Ordering::Acquire)
     }
 
     pub async fn wait_for_queue_change(&self) {
@@ -536,7 +570,7 @@ impl AppState {
         &self,
         now: DateTime<Utc>,
     ) -> BdlResult<Option<DownloadTask>> {
-        let mut queue = self.queue_edit()?;
+        let mut queue = self.queue.lock().map_err(|_| state_poisoned("queue"))?;
         if self.file_cleanup_active.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -549,22 +583,21 @@ impl AppState {
             .removals
             .lock()
             .map_err(|_| state_poisoned("removals"))?;
-        let Some(task_index) = queue.iter().position(|task| {
+        let Some(current) = queue.iter_mut().find(|task| {
             task.can_start_at(now)
                 && !cancellations.contains_key(&task.id)
                 && !removals.contains(&task.id)
         }) else {
             return Ok(None);
         };
-
-        queue[task_index].status = if queue[task_index].media_selection.deferred.is_some() {
+        let mut task = current.clone();
+        task.status = if task.media_selection.deferred.is_some() {
             TaskStatus::Parsing
         } else {
             TaskStatus::Downloading
         };
-        queue[task_index].scheduled_at = None;
-        let task = queue[task_index].clone();
-        self.persist_queue_edit(&mut queue)?;
+        task.scheduled_at = None;
+        let task = self.persist_task_update(current, task)?;
         cancellations.insert(task.id.clone(), FetchCancelToken::new());
         Ok(Some(task))
     }
@@ -628,13 +661,17 @@ impl AppState {
         let task = queue
             .iter_mut()
             .find(|task| task.id == task_id)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("任务 `{task_id}` 不存在。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
+                    format!("任务 `{task_id}` 不存在。"),
+                )
             })?;
         if !matches!(task.status, TaskStatus::Waiting | TaskStatus::Paused) {
-            return Err(BdlError::Planning {
-                message: "只有排队中或已暂停的任务可以设置开始时间。".to_owned(),
-            });
+            return Err(BdlError::classified(
+                ErrorCode::QueueScheduleUnavailable,
+                "只有排队中或已暂停的任务可以设置开始时间。",
+            ));
         }
 
         task.status = TaskStatus::Waiting;
@@ -650,21 +687,28 @@ impl AppState {
         task_id: &str,
         speed_limit_bytes_per_second: Option<u64>,
     ) -> BdlResult<DownloadTask> {
-        validate_speed_limit(speed_limit_bytes_per_second, "单任务下载限速")?;
+        validate_speed_limit(
+            speed_limit_bytes_per_second,
+            bdl_core::settings::SpeedLimitScope::Task,
+        )?;
         let mut queue = self.queue_edit()?;
         let task = queue
             .iter_mut()
             .find(|task| task.id == task_id)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("任务 `{task_id}` 不存在。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
+                    format!("任务 `{task_id}` 不存在。"),
+                )
             })?;
         if !matches!(
             task.status,
             TaskStatus::Waiting | TaskStatus::Paused | TaskStatus::Failed
         ) {
-            return Err(BdlError::Planning {
-                message: "请先暂停任务，再修改单任务下载限速。".to_owned(),
-            });
+            return Err(BdlError::classified(
+                ErrorCode::QueuePauseBeforeLimit,
+                "请先暂停任务，再修改单任务下载限速。",
+            ));
         }
 
         task.speed_limit_bytes_per_second = speed_limit_bytes_per_second;
@@ -682,8 +726,11 @@ impl AppState {
         let task_index = queue
             .iter()
             .position(|task| task.id == task_id)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("任务 `{task_id}` 不存在。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
+                    format!("任务 `{task_id}` 不存在。"),
+                )
             })?;
 
         let current = queue[task_index].status;
@@ -736,15 +783,19 @@ impl AppState {
                 continue;
             }
             let Some(&index) = indices.get(id) else {
-                result
-                    .failed
-                    .push((id.clone(), format!("任务 `{id}` 不存在。")));
+                result.failed.push((
+                    id.clone(),
+                    bdl_core::BdlError::classified(
+                        bdl_core::public_error::ErrorCode::QueueTaskMissing,
+                        format!("任务 `{id}` 不存在。"),
+                    ),
+                ));
                 continue;
             };
             if (status.can_start() || retry)
                 && let Err(error) = self.ensure_not_removing(id)
             {
-                result.failed.push((id.clone(), error.to_string()));
+                result.failed.push((id.clone(), error));
                 continue;
             }
             let task = &mut queue[index];
@@ -754,7 +805,10 @@ impl AppState {
                 if ignores_status_transition(task.status, status) {
                     result.failed.push((
                         id.clone(),
-                        "任务已开始合并或已完成，无法暂停或取消。".into(),
+                        bdl_core::BdlError::classified(
+                            bdl_core::public_error::ErrorCode::QueueTransitionBlocked,
+                            "任务已开始合并或已完成，无法暂停或取消。",
+                        ),
                     ));
                     continue;
                 }
@@ -815,25 +869,30 @@ impl AppState {
         resource_id: &str,
         status: ResourceStatus,
     ) -> BdlResult<DownloadTask> {
-        let mut queue = self.queue_edit()?;
-        let task_index = queue
-            .iter()
-            .position(|task| task.id == task_id)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("任务 `{task_id}` 不存在。"),
+        let mut queue = self.queue.lock().map_err(|_| state_poisoned("queue"))?;
+        let current = queue
+            .iter_mut()
+            .find(|task| task.id == task_id)
+            .ok_or_else(|| {
+                BdlError::classified(
+                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
+                    format!("任务 `{task_id}` 不存在。"),
+                )
             })?;
-        let resource = queue[task_index]
+        let mut task = current.clone();
+        let resource = task
             .resources
             .iter_mut()
             .find(|resource| resource.id == resource_id)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("资源 `{resource_id}` 不存在。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    ErrorCode::MediaInputMissing,
+                    format!("资源 `{resource_id}` 不存在。"),
+                )
             })?;
 
         resource.status = status;
-        let task = queue[task_index].clone();
-        self.persist_queue_edit(&mut queue)?;
-        Ok(task)
+        self.persist_task_update(current, task)
     }
 
     pub fn retry_task(&self, task_id: &str) -> BdlResult<DownloadTask> {
@@ -842,8 +901,11 @@ impl AppState {
         let task_index = queue
             .iter()
             .position(|task| task.id == task_id)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("任务 `{task_id}` 不存在。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
+                    format!("任务 `{task_id}` 不存在。"),
+                )
             })?;
 
         reset_task_for_retry(&mut queue[task_index]);
@@ -858,6 +920,7 @@ impl AppState {
         task_id: &str,
         next: TaskStatus,
         cancel_token: &FetchCancelToken,
+        failure: Option<&QueueLogEntry>,
     ) -> BdlResult<Option<DownloadTask>> {
         let mut queue = self.queue_edit()?;
         let Some(task) = queue.iter_mut().find(|task| task.id == task_id) else {
@@ -867,7 +930,9 @@ impl AppState {
         // completion must also leave an explicitly resumed/scheduled task alone.
         let can_finish = match (task.status, next) {
             (TaskStatus::Downloading, TaskStatus::Waiting | TaskStatus::Failed)
-            | (TaskStatus::Parsing, TaskStatus::Failed) => !cancel_token.is_cancelled(),
+            | (TaskStatus::Parsing | TaskStatus::MuxQueued, TaskStatus::Failed) => {
+                !cancel_token.is_cancelled()
+            }
             (TaskStatus::Muxing, TaskStatus::Failed) => true,
             _ => false,
         };
@@ -880,7 +945,15 @@ impl AppState {
             task.status = next;
         }
         let updated = task.clone();
-        self.persist_queue_edit(&mut queue)?;
+        if let Some(failure) = failure {
+            self.storage
+                .lock()
+                .map_err(|_| state_poisoned("storage"))?
+                .apply_queue_failure(&queue.current, &queue.next, failure)?;
+            self.install_queue_edit(&mut queue);
+        } else {
+            self.persist_queue_edit(&mut queue)?;
+        }
         Ok(Some(updated))
     }
 
@@ -896,21 +969,24 @@ impl AppState {
                 && resource.status != ResourceStatus::Completed
         });
         if needs_audio && task.media_selection.audio_codec.is_none() {
-            return Err(BdlError::Planning {
-                message: "此旧任务未记录音频编码，无法刷新下载地址，请重新创建任务。".to_owned(),
-            });
+            return Err(BdlError::classified(
+                ErrorCode::QueueRefreshMetadataMissing,
+                "此旧任务未记录音频编码，无法刷新下载地址，请重新创建任务。",
+            ));
         }
         let refresh_ids = task_media_refresh_ids(&task)?;
         let refreshed = self
             .resolve_media_input_with_streams(refresh_ids.input, Some(refresh_ids.cid), cooldown)
             .await?;
-        let part =
-            find_part_by_cid(&refreshed, refresh_ids.cid).ok_or_else(|| BdlError::Planning {
-                message: format!(
+        let part = find_part_by_cid(&refreshed, refresh_ids.cid).ok_or_else(|| {
+            BdlError::classified(
+                ErrorCode::QueueSelectionChanged,
+                format!(
                     "刷新下载地址失败：视频解析结果缺少 CID `{}`。",
                     refresh_ids.cid
                 ),
-            })?;
+            )
+        })?;
         let needs_video = task.resources.iter().any(|resource| {
             resource.intent == DownloadResourceIntent::Video
                 && resource.status != ResourceStatus::Completed
@@ -924,8 +1000,11 @@ impl AppState {
                     Some(&task.media_selection.video_codec),
                     task.media_selection.video_bandwidth,
                 )
-                .ok_or_else(|| BdlError::Planning {
-                    message: format!("刷新下载地址失败：`{}` 缺少视频流。", part.title),
+                .ok_or_else(|| {
+                    BdlError::classified(
+                        ErrorCode::DownloadNoTracks,
+                        format!("刷新下载地址失败：`{}` 缺少视频流。", part.title),
+                    )
                 })?,
             )
         } else {
@@ -940,8 +1019,11 @@ impl AppState {
                     task.media_selection.audio_codec.as_deref(),
                     task.media_selection.audio_bandwidth,
                 )
-                .ok_or_else(|| BdlError::Planning {
-                    message: format!("刷新下载地址失败：`{}` 缺少音频流。", part.title),
+                .ok_or_else(|| {
+                    BdlError::classified(
+                        ErrorCode::DownloadNoTracks,
+                        format!("刷新下载地址失败：`{}` 缺少音频流。", part.title),
+                    )
                 })?,
             )
         } else {
@@ -959,8 +1041,11 @@ impl AppState {
             .iter()
             .find(|task| task.id == task_id)
             .map(|task| task.status)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("任务 `{task_id}` 不存在。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
+                    format!("任务 `{task_id}` 不存在。"),
+                )
             })
     }
 
@@ -982,10 +1067,7 @@ impl AppState {
             .storage
             .lock()
             .map_err(|_| state_poisoned("storage"))?
-            .load_completed_records()?
-            .into_iter()
-            .map(|record| (record.task_id, record.completed_at))
-            .collect();
+            .completed_queue_times()?;
         Ok(tasks
             .into_iter()
             .map(|task| {
@@ -1006,9 +1088,26 @@ impl AppState {
             .iter()
             .find(|task| task.id == task_id)
             .cloned()
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("任务 `{task_id}` 不存在。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
+                    format!("任务 `{task_id}` 不存在。"),
+                )
             })
+    }
+
+    pub(crate) fn completed_task_snapshots(
+        &self,
+        ids: &HashSet<String>,
+    ) -> BdlResult<Vec<DownloadTask>> {
+        Ok(self
+            .queue
+            .lock()
+            .map_err(|_| state_poisoned("queue"))?
+            .iter()
+            .filter(|task| task.status == TaskStatus::Completed && ids.contains(&task.id))
+            .cloned()
+            .collect())
     }
 
     pub(crate) fn commit_queued_download(
@@ -1073,8 +1172,11 @@ impl AppState {
                     .strip_prefix(&planned.id)
                     .and_then(|suffix| suffix.strip_prefix(":copy:"))
                     .and_then(|index| index.parse().ok())
-                    .ok_or_else(|| BdlError::Planning {
-                        message: "下载任务标识已改变。".into(),
+                    .ok_or_else(|| {
+                        BdlError::classified(
+                            ErrorCode::QueueSelectionChanged,
+                            "下载任务标识已改变。",
+                        )
                     })?;
                 let mut reserved = others.iter().flat_map(DownloadTask::file_paths).collect();
                 let path = bdl_core::naming::unique_path_with_stem_limit(
@@ -1098,7 +1200,7 @@ impl AppState {
             advance_post(&mut queue[index], false);
         }
         let task = queue[index].clone();
-        self.persist_queue_edit(&mut queue)?;
+        self.persist_download_result(&mut queue, &task)?;
         Ok(Some(task))
     }
 
@@ -1120,8 +1222,8 @@ impl AppState {
         }
         let total = parts.len();
         let mut pending = std::collections::VecDeque::from(parts);
-        let first = pending.pop_front().ok_or_else(|| BdlError::Planning {
-            message: "该投稿没有可下载的视频。".into(),
+        let first = pending.pop_front().ok_or_else(|| {
+            BdlError::classified(ErrorCode::DownloadNoTracks, "该投稿没有可下载的视频。")
         })?;
         task.media_selection.deferred = Some(Box::new(first));
         task.media_selection.post = Some(Box::new(PostDownload {
@@ -1151,8 +1253,27 @@ impl AppState {
         }
         advance_post(task, true);
         let task = task.clone();
-        self.persist_queue_edit(&mut queue)?;
+        self.persist_download_result(&mut queue, &task)?;
         Ok(Some(task))
+    }
+
+    pub(crate) fn transition_post_processing(
+        &self,
+        task_id: &str,
+        expected: TaskStatus,
+        next: TaskStatus,
+        token: &FetchCancelToken,
+    ) -> BdlResult<Option<DownloadTask>> {
+        let mut queue = self.queue.lock().map_err(|_| state_poisoned("queue"))?;
+        let Some(current) = queue.iter_mut().find(|task| task.id == task_id) else {
+            return Ok(None);
+        };
+        if current.status != expected || token.is_cancelled() {
+            return Ok(None);
+        }
+        let mut task = current.clone();
+        task.status = next;
+        self.persist_task_update(current, task).map(Some)
     }
 
     fn replace_task_media_urls(
@@ -1165,8 +1286,11 @@ impl AppState {
         let task_index = queue
             .iter()
             .position(|task| task.id == task_id)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("任务 `{task_id}` 不存在。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
+                    format!("任务 `{task_id}` 不存在。"),
+                )
             })?;
 
         for resource in &mut queue[task_index].resources {
@@ -1204,6 +1328,7 @@ impl AppState {
 
     pub fn append_operation_error(
         &self,
+        problem: Option<&bdl_core::public_error::PublicError>,
         command: &str,
         code: &str,
         message: &str,
@@ -1213,7 +1338,7 @@ impl AppState {
         self.storage
             .lock()
             .map_err(|_| state_poisoned("storage"))?
-            .append_operation_error(command, code, message, detail, environment)
+            .append_operation_error(problem, command, code, message, detail, environment)
     }
 
     pub fn operation_errors(
@@ -1245,15 +1370,6 @@ impl AppState {
             .lock()
             .map_err(|_| state_poisoned("storage"))?
             .clear_finished_task_logs()
-    }
-
-    pub fn record_completed_task(&self, task: &DownloadTask) -> BdlResult<()> {
-        let logs = self.task_logs(&task.id, 1000)?;
-        self.storage
-            .lock()
-            .map_err(|_| state_poisoned("storage"))?
-            .save_completed_record(task, &logs)?;
-        Ok(())
     }
 
     pub fn settings(&self) -> BdlResult<SettingsSnapshot> {
@@ -1293,8 +1409,11 @@ impl AppState {
         let task = queue
             .iter_mut()
             .find(|task| task.id == task_id)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("未找到任务 {task_id}。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    ErrorCode::QueueTaskMissing,
+                    format!("未找到任务 {task_id}。"),
+                )
             })?;
         task.export_target = export_target;
         let updated = task.clone();
@@ -1314,8 +1433,11 @@ impl AppState {
         let task = queue
             .iter_mut()
             .find(|task| task.id == task_id)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("未找到任务 {task_id}。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    ErrorCode::QueueTaskMissing,
+                    format!("未找到任务 {task_id}。"),
+                )
             })?;
         task.export_target = export_target;
         task.media_selection.artifacts = artifacts;
@@ -1339,8 +1461,11 @@ impl AppState {
         let task = queue
             .iter_mut()
             .find(|task| task.id == task_id)
-            .ok_or_else(|| BdlError::Planning {
-                message: format!("未找到任务 {task_id}。"),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    ErrorCode::QueueTaskMissing,
+                    format!("未找到任务 {task_id}。"),
+                )
             })?;
         task.media_selection.outputs_verified = true;
         let updated = task.clone();
@@ -1653,9 +1778,47 @@ impl AppState {
     }
 
     pub(crate) fn persist_queue_edit(&self, queue: &mut QueueEdit<'_>) -> BdlResult<()> {
+        if *queue.current == queue.next {
+            return Ok(());
+        }
         self.persist_queue(&queue.current, &queue.next)?;
-        queue.current.clone_from(&queue.next);
+        self.install_queue_edit(queue);
         Ok(())
+    }
+
+    fn persist_download_result(
+        &self,
+        queue: &mut QueueEdit<'_>,
+        task: &DownloadTask,
+    ) -> BdlResult<()> {
+        if task.status != TaskStatus::Completed {
+            return self.persist_queue_edit(queue);
+        }
+        self.storage
+            .lock()
+            .map_err(|_| state_poisoned("storage"))?
+            .apply_queue_completion(&queue.current, &queue.next, task)?;
+        self.install_queue_edit(queue);
+        Ok(())
+    }
+
+    fn install_queue_edit(&self, queue: &mut QueueEdit<'_>) {
+        queue.current.clone_from(&queue.next);
+        self.queue_revision.fetch_add(1, Ordering::Release);
+    }
+
+    fn persist_task_update(
+        &self,
+        current: &mut DownloadTask,
+        next: DownloadTask,
+    ) -> BdlResult<DownloadTask> {
+        if *current != next {
+            // A task-local update preserves its persisted sort order and touches only changed resources.
+            self.persist_queue(std::slice::from_ref(current), std::slice::from_ref(&next))?;
+            current.clone_from(&next);
+            self.queue_revision.fetch_add(1, Ordering::Release);
+        }
+        Ok(next)
     }
 
     pub(crate) fn persist_queue(
@@ -1682,7 +1845,7 @@ impl AppState {
         ));
         let next = operation
             .run(self.parse_pacer.run_retry(
-                self.settings()?.parse_rules,
+                Some(self.settings()?.parse_rules),
                 crate::parse_pacing::CooldownBehavior::Report,
                 || {
                     let mut next = tree.clone();
@@ -1691,7 +1854,7 @@ impl AppState {
                         Ok(next)
                     }
                 },
-                |_| 1,
+                |_| true,
                 |phase| operation.phase(phase),
             ))
             .await?;
@@ -1762,10 +1925,10 @@ impl AppState {
         let resolution = DownloadResolution::for_url_refresh();
         self.parse_pacer
             .run_retry(
-                self.settings()?.parse_rules,
+                None,
                 cooldown,
                 || resolution.resolve_source(client.clone(), input.clone(), target_cid),
-                |_| 0,
+                |_| false,
                 |_| {},
             )
             .await
@@ -1907,9 +2070,10 @@ pub type SettingsSnapshot = AppSettings;
 pub type AccountSnapshot = AccountSummary;
 
 fn state_poisoned(name: &'static str) -> BdlError {
-    BdlError::Planning {
-        message: format!("state lock `{name}` is poisoned"),
-    }
+    BdlError::classified(
+        ErrorCode::PlatformFailed,
+        format!("state lock `{name}` is poisoned"),
+    )
 }
 
 fn account_session_changed() -> BdlError {
@@ -1928,6 +2092,26 @@ fn select_startup_data_dir(preferred: &std::path::Path, legacy: &std::path::Path
 
 fn has_persisted_state(path: &std::path::Path) -> bool {
     path.join("settings.json").is_file() || path.join("tasks.sqlite").is_file()
+}
+
+fn lock_queue_directory(data_dir: &std::path::Path) -> BdlResult<fs::File> {
+    fs::create_dir_all(data_dir).path_context("create_queue_directory", data_dir)?;
+    let path = data_dir.join("queue.lock");
+    // Keep the same inode across restarts. Only the OS lock grants ownership.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .path_context("open_queue_lock", &path)?;
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(file),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Err(BdlError::QueueInUse)
+        }
+        Err(error) => Err(error).path_context("lock_queue_directory", &path),
+    }
 }
 
 fn load_settings(path: &PathBuf) -> BdlResult<SettingsSnapshot> {
@@ -2064,8 +2248,11 @@ fn legacy_task_media_refresh_ids(task: &DownloadTask) -> BdlResult<TaskMediaRefr
         .id
         .split_once(":part:")
         .map(|(_, part_segment)| part_segment)
-        .ok_or_else(|| BdlError::Planning {
-            message: format!("任务 `{}` 缺少可刷新媒体标识。", task.title),
+        .ok_or_else(|| {
+            BdlError::classified(
+                ErrorCode::QueueRefreshMetadataMissing,
+                format!("任务 `{}` 缺少可刷新媒体标识。", task.title),
+            )
         })?;
 
     if let Some(ids) = episode_task_media_refresh_ids(part_segment, "bangumi")? {
@@ -2080,14 +2267,20 @@ fn legacy_task_media_refresh_ids(task: &DownloadTask) -> BdlResult<TaskMediaRefr
     let video_key = parts
         .next()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| BdlError::Planning {
-            message: format!("任务 `{}` 缺少视频 ID，无法刷新下载地址。", task.title),
+        .ok_or_else(|| {
+            BdlError::classified(
+                ErrorCode::QueueRefreshMetadataMissing,
+                format!("任务 `{}` 缺少视频 ID，无法刷新下载地址。", task.title),
+            )
         })?;
     let cid = parts
         .next()
         .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| BdlError::Planning {
-            message: format!("任务 `{}` 缺少 CID，无法刷新下载地址。", task.title),
+        .ok_or_else(|| {
+            BdlError::classified(
+                ErrorCode::QueueRefreshMetadataMissing,
+                format!("任务 `{}` 缺少 CID，无法刷新下载地址。", task.title),
+            )
         })?;
     let input = match classify_input(video_key)? {
         ClassifiedInput::VideoAid(aid) => ClassifiedInput::VideoAid(aid),
@@ -2111,14 +2304,23 @@ fn episode_task_media_refresh_ids(
         return Ok(None);
     }
 
-    let _season_id = parse_positive_u64(parts.next()).ok_or_else(|| BdlError::Planning {
-        message: format!("任务缺少 {kind} season ID，无法刷新下载地址。"),
+    let _season_id = parse_positive_u64(parts.next()).ok_or_else(|| {
+        BdlError::classified(
+            ErrorCode::QueueRefreshMetadataMissing,
+            format!("任务缺少 {kind} season ID，无法刷新下载地址。"),
+        )
     })?;
-    let ep_id = parse_positive_u64(parts.next()).ok_or_else(|| BdlError::Planning {
-        message: format!("任务缺少 {kind} ep ID，无法刷新下载地址。"),
+    let ep_id = parse_positive_u64(parts.next()).ok_or_else(|| {
+        BdlError::classified(
+            ErrorCode::QueueRefreshMetadataMissing,
+            format!("任务缺少 {kind} ep ID，无法刷新下载地址。"),
+        )
     })?;
-    let cid = parse_positive_u64(parts.next()).ok_or_else(|| BdlError::Planning {
-        message: format!("任务缺少 {kind} CID，无法刷新下载地址。"),
+    let cid = parse_positive_u64(parts.next()).ok_or_else(|| {
+        BdlError::classified(
+            ErrorCode::QueueRefreshMetadataMissing,
+            format!("任务缺少 {kind} CID，无法刷新下载地址。"),
+        )
     })?;
     let raw_url = format!("https://www.bilibili.com/{kind}/play/ep{ep_id}");
     let input = match kind {
@@ -2213,8 +2415,7 @@ mod tests {
         append_new_tasks, append_source_page, dedupe_tasks_by_id, hydrate_placeholder_part,
         load_account_snapshot, merge_browsed_page, next_page_request, normalize_selected_part_ids,
         prepare_startup_recovery, remap_selected_part_ids, select_startup_data_dir,
-        select_task_stream, should_continue_loading, should_expand_initial_source,
-        task_media_refresh_ids,
+        select_task_stream, should_continue_loading, task_media_refresh_ids,
     };
     use crate::secure_store::SecureStore;
     use chrono::Utc;
@@ -2387,6 +2588,38 @@ mod tests {
             .expect("preferred marker should be written");
         assert_eq!(select_startup_data_dir(&preferred, &legacy), preferred);
 
+        let state = AppState::new(&preferred, root.join("downloads")).unwrap();
+        let mut task = task_with_id("task:owned");
+        task.status = TaskStatus::Waiting;
+        state
+            .enqueue_tasks_with_duplicate_policy(
+                vec![task],
+                DuplicateTaskPolicy::Skip,
+                DuplicateNamingStrategy::AppendSuffix,
+            )
+            .unwrap();
+        state.take_next_startable_task().unwrap().unwrap();
+        assert!(matches!(
+            AppState::new(&preferred, root.join("downloads")),
+            Err(bdl_core::BdlError::QueueInUse)
+        ));
+        assert_eq!(
+            state.task_status("task:owned").unwrap(),
+            TaskStatus::Downloading
+        );
+        let persisted = TaskStorage::open(preferred.join("tasks.sqlite"))
+            .unwrap()
+            .load_tasks()
+            .unwrap();
+        assert_eq!(persisted[0].status, TaskStatus::Downloading);
+        drop(state);
+        let reopened = AppState::new(&preferred, root.join("downloads")).unwrap();
+        assert_eq!(
+            reopened.task_status("task:owned").unwrap(),
+            TaskStatus::Paused
+        );
+        drop(reopened);
+
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2432,7 +2665,7 @@ mod tests {
         assert!(state.take_next_startable_task().unwrap().is_none());
         assert!(
             state
-                .finish_task_attempt("task:refresh", TaskStatus::Failed, &token)
+                .finish_task_attempt("task:refresh", TaskStatus::Failed, &token, None)
                 .unwrap()
                 .is_none()
         );
@@ -2458,22 +2691,79 @@ mod tests {
         let state = test_state_with_tasks(&data_dir, vec![task]);
         let token = state.register_task_cancel_token("task:refresh").unwrap();
         let retried = state
-            .finish_task_attempt("task:refresh", TaskStatus::Waiting, &token)
+            .finish_task_attempt("task:refresh", TaskStatus::Waiting, &token, None)
             .unwrap()
             .unwrap();
         assert_eq!(retried.status, TaskStatus::Waiting);
         assert_eq!(retried.resources[0].status, ResourceStatus::Completed);
         assert_eq!(retried.resources[1].status, ResourceStatus::Pending);
         state
-            .update_task_status("task:refresh", TaskStatus::Muxing)
+            .update_task_status("task:refresh", TaskStatus::Downloading)
             .unwrap();
+        let waiting = state
+            .transition_post_processing(
+                "task:refresh",
+                TaskStatus::Downloading,
+                TaskStatus::MuxQueued,
+                &token,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(waiting.status, TaskStatus::MuxQueued);
+        let paused = state
+            .update_task_status("task:refresh", TaskStatus::Paused)
+            .unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(paused.resources[0].status, ResourceStatus::Completed);
+        assert!(token.is_cancelled());
+        assert!(
+            state
+                .transition_post_processing(
+                    "task:refresh",
+                    TaskStatus::MuxQueued,
+                    TaskStatus::Muxing,
+                    &token,
+                )
+                .unwrap()
+                .is_none()
+        );
+        state.clear_task_cancel_token("task:refresh").unwrap();
+        state
+            .update_task_status("task:refresh", TaskStatus::Waiting)
+            .unwrap();
+        let resumed = state.take_next_startable_task().unwrap().unwrap();
+        assert_eq!(resumed.status, TaskStatus::Downloading);
+        let token = state.register_task_cancel_token("task:refresh").unwrap();
+        let revision = state.queue_revision();
+        state
+            .transition_post_processing(
+                "task:refresh",
+                TaskStatus::Downloading,
+                TaskStatus::Muxing,
+                &token,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(state.queue_revision() > revision);
         token.cancel(); // Pause during muxing is ignored; a real mux failure still counts.
+        let problem = crate::commands::CommandError::coded(
+            bdl_core::public_error::ErrorCode::MediaFfmpegMissing,
+            "ffmpeg",
+        );
+        let entry = problem.task_log("task:refresh", "mux");
         let failed = state
-            .finish_task_attempt("task:refresh", TaskStatus::Failed, &token)
+            .finish_task_attempt("task:refresh", TaskStatus::Failed, &token, Some(&entry))
             .unwrap()
             .unwrap();
         assert_eq!(failed.status, TaskStatus::Failed);
         drop(state);
+        let reopened = TaskStorage::open(data_dir.join("tasks.sqlite")).unwrap();
+        assert_eq!(reopened.load_tasks().unwrap()[0].status, TaskStatus::Failed);
+        assert_eq!(
+            reopened.load_task_logs("task:refresh", 1).unwrap()[0].problem,
+            entry.problem
+        );
+        drop(reopened);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -2490,7 +2780,7 @@ mod tests {
                 state.update_task_status("task:refresh", status).unwrap();
                 assert!(
                     state
-                        .finish_task_attempt("task:refresh", next, &token)
+                        .finish_task_attempt("task:refresh", next, &token, None)
                         .unwrap()
                         .is_none()
                 );
@@ -2626,13 +2916,54 @@ mod tests {
             status: ResourceStatus::Pending,
         }];
 
-        let result = state
-            .enqueue_tasks_with_duplicate_policy(
-                vec![planned],
-                DuplicateTaskPolicy::Create,
-                DuplicateNamingStrategy::AppendSuffix,
+        let original = serde_json::json!({ "id": "job", "status": "preparing" });
+        state
+            .storage
+            .lock()
+            .unwrap()
+            .save_preparation_record("job", "preparing", &original)
+            .unwrap();
+        let db = rusqlite::Connection::open(data_dir.join("tasks.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_preparation BEFORE UPDATE ON task_preparations
+            BEGIN SELECT RAISE(ABORT, 'preparation write failed'); END;",
+        )
+        .unwrap();
+        let commit =
+            || {
+                state.enqueue_prepared_tasks(
+            vec![planned.clone()],
+            DuplicateTaskPolicy::Create,
+            DuplicateNamingStrategy::AppendSuffix,
+            "job",
+            |outcome| Ok(("completed", serde_json::json!({
+                "id": "job", "status": "completed", "created": outcome.inserted.len()
+            }))),
+        )
+            };
+        assert!(commit().is_err());
+        assert_eq!(state.queue_snapshot().unwrap().len(), 2);
+        let task_count: usize = db
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(task_count, 2);
+        assert_eq!(
+            state.storage.lock().unwrap().preparation_records().unwrap(),
+            vec![original]
+        );
+        db.execute_batch("DROP TRIGGER reject_preparation;")
+            .unwrap();
+
+        let result = commit().expect("duplicate copy and preparation should be committed together");
+        let status: String = db
+            .query_row(
+                "SELECT status FROM task_preparations WHERE id = 'job'",
+                [],
+                |row| row.get(0),
             )
-            .expect("duplicate copy should be created");
+            .unwrap();
+        assert_eq!(status, "completed");
+        drop(db);
 
         assert_eq!(result.inserted[0].id, "task:source:part:copy:2");
         assert!(result.inserted[0].output_path.ends_with("fixture (1).mp4"));
@@ -2645,6 +2976,7 @@ mod tests {
                 .target_path
                 .ends_with("fixture (1).video.m4s")
         );
+        drop(state);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -2655,15 +2987,20 @@ mod tests {
         interrupted.resources = vec![resource_with_status(ResourceStatus::Downloading)];
         let mut completed = task_with_id("task:completed");
         completed.status = TaskStatus::Completed;
-        let mut queue = vec![interrupted, completed];
+        let mut pending_mux = task_with_id("task:pending-mux");
+        pending_mux.status = TaskStatus::MuxQueued;
+        pending_mux.resources = vec![resource_with_status(ResourceStatus::Completed)];
+        let mut queue = vec![interrupted, completed, pending_mux];
 
         let snapshot = prepare_startup_recovery(&mut queue, false);
 
-        assert_eq!(snapshot.task_ids, ["task:interrupted"]);
+        assert_eq!(snapshot.task_ids, ["task:interrupted", "task:pending-mux"]);
         assert!(!snapshot.auto_recovery_enabled);
         assert_eq!(queue[0].status, TaskStatus::Paused);
         assert_eq!(queue[0].resources[0].status, ResourceStatus::Pending);
         assert_eq!(queue[1].status, TaskStatus::Completed);
+        assert_eq!(queue[2].status, TaskStatus::Paused);
+        assert_eq!(queue[2].resources[0].status, ResourceStatus::Completed);
     }
 
     #[test]
@@ -2760,18 +3097,6 @@ mod tests {
         assert!(!should_continue_loading(false, 150, None));
         assert!(should_continue_loading(true, 99, Some(100)));
         assert!(!should_continue_loading(true, 100, Some(100)));
-    }
-
-    #[test]
-    fn workspace_parse_keeps_large_uploader_sources_paged() {
-        assert!(!should_expand_initial_source(SourceKind::Uploader, true));
-    }
-
-    #[test]
-    fn workspace_parse_keeps_container_sources_paged() {
-        assert!(!should_expand_initial_source(SourceKind::Favorite, true));
-        assert!(!should_expand_initial_source(SourceKind::Collection, true));
-        assert!(!should_expand_initial_source(SourceKind::Series, true));
     }
 
     #[test]
@@ -3556,16 +3881,44 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("bdl-completion-times-{}", uuid::Uuid::new_v4()));
         let mut done = task_with_id("done");
-        done.status = TaskStatus::Completed;
+        done.status = TaskStatus::Muxing;
         let active = task_with_id("active");
-        let state = test_state_with_tasks(&dir, vec![done.clone(), active.clone()]);
-        state.record_completed_task(&done).unwrap();
-        state.record_completed_task(&active).unwrap();
+        let state = test_state_with_tasks(&dir, vec![done, active.clone()]);
+        let db = rusqlite::Connection::open(dir.join("tasks.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_history BEFORE INSERT ON history
+            BEGIN SELECT RAISE(ABORT, 'history write failed'); END;",
+        )
+        .unwrap();
+        let token = state.register_task_cancel_token("done").unwrap();
+        assert!(state.complete_download_part("done", &token).is_err());
+        assert_eq!(state.task_status("done").unwrap(), TaskStatus::Muxing);
+        let on_disk: String = db
+            .query_row("SELECT status FROM tasks WHERE id = 'done'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<TaskStatus>(&on_disk).unwrap(),
+            TaskStatus::Muxing
+        );
+        db.execute_batch("DROP TRIGGER reject_history;").unwrap();
+        drop(db);
+        let done = state
+            .complete_download_part("done", &token)
+            .unwrap()
+            .unwrap();
         let history = state
             .storage
             .lock()
             .unwrap()
             .load_completed_records()
+            .unwrap();
+        state
+            .storage
+            .lock()
+            .unwrap()
+            .save_completed_record(&active, &[])
             .unwrap();
         let expected = &history
             .iter()
@@ -3680,18 +4033,14 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let failure = crate::commands::CommandError::from(bdl_core::BdlError::Fetch {
-            message: format!(
+        let failure = crate::commands::CommandError::from(bdl_core::BdlError::classified(
+            bdl_core::public_error::ErrorCode::DownloadBodyFailed,
+            format!(
                 "[stage=fetch_resource code=response_body_failed] {sources}\nCookie: SESSDATA=private-cookie\nhttps://cdn.test/video?token=private-token"
             ),
-        });
+        ));
         state
-            .append_task_log(bdl_core::queue::QueueLogEntry {
-                task_id: task_id.to_owned(),
-                level: bdl_core::queue::QueueLogLevel::Error,
-                message: failure.diagnostic_message(),
-                created_at: Utc::now().to_rfc3339(),
-            })
+            .append_task_log(failure.task_log(task_id, "download_video"))
             .expect("diagnostic should persist");
         let log =
             crate::diagnostic_export::redact_log(state.task_logs(task_id, 10).unwrap().remove(0));
@@ -3703,6 +4052,7 @@ mod tests {
         assert!(!log.message.contains("<truncated>"));
         state
             .append_operation_error(
+                failure.problem.as_deref(),
                 "selection_create_tasks",
                 &failure.code,
                 &failure.message,
@@ -3713,6 +4063,8 @@ mod tests {
         drop(state);
         let reopened = TaskStorage::open(data_dir.join("tasks.sqlite")).unwrap();
         let persisted = reopened.operation_errors(20).unwrap();
+        assert_eq!(persisted[0].problem.as_ref(), failure.problem.as_deref());
+        assert_eq!(log.problem.as_ref(), failure.problem.as_deref());
         let detail = persisted[0].detail.as_deref().unwrap();
         for source in 1..=3 {
             assert!(detail.contains(&format!("cause=source-{source}-end")));
@@ -3752,6 +4104,7 @@ mod tests {
             queue_worker_active: AtomicBool::new(false),
             last_queue_start: Mutex::new(None),
             queue_changed: Notify::new(),
+            queue_revision: AtomicU64::new(0),
             queue_cancellations: Mutex::new(HashMap::new()),
             startup_recovery: Mutex::new(StartupRecoverySnapshot::default()),
             removals: Default::default(),
@@ -3761,6 +4114,7 @@ mod tests {
             mobile_storage: crate::mobile_storage::MobileStorage::unsupported(),
             media_mux: crate::media_mux::MediaMuxBackend::platform_default(),
             task_execution: crate::task_execution::TaskExecutionBackend::noop(),
+            _queue_owner: super::lock_queue_directory(data_dir).unwrap(),
         }
     }
 
@@ -3800,6 +4154,8 @@ mod tests {
                 kind: "uploader_videos".to_owned(),
                 title: "fixture owner 的投稿".to_owned(),
                 items: vec![NormalizedItem {
+                    episode_number: None,
+                    collection: None,
                     nfo_metadata: Default::default(),
                     id: ItemId("item:uploader:1001:BV1xx411c7mD".to_owned()),
                     title: "fixture upload".to_owned(),
@@ -3846,6 +4202,8 @@ mod tests {
                 kind: label.to_owned(),
                 title: "fixture source".to_owned(),
                 items: vec![NormalizedItem {
+                    episode_number: None,
+                    collection: None,
                     nfo_metadata: Default::default(),
                     id: ItemId(format!("item:{label}:123:456")),
                     title: "fixture episode".to_owned(),
@@ -3886,6 +4244,8 @@ mod tests {
                 kind: "uploader_videos".to_owned(),
                 title: "fixture owner 的投稿".to_owned(),
                 items: vec![NormalizedItem {
+                    episode_number: None,
+                    collection: None,
                     nfo_metadata: Default::default(),
                     id: ItemId("item:uploader:1001:BV1yy411c7mD".to_owned()),
                     title: "fixture upload page 2".to_owned(),
@@ -3932,6 +4292,8 @@ mod tests {
                 kind: "video".to_owned(),
                 title: "fixture upload".to_owned(),
                 items: vec![NormalizedItem {
+                    episode_number: None,
+                    collection: None,
                     nfo_metadata: Default::default(),
                     id: ItemId("item:BV1xx411c7mD".to_owned()),
                     title: "fixture upload".to_owned(),

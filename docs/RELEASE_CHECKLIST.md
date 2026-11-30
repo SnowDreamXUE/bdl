@@ -25,6 +25,13 @@
 - [ ] 安装包与诊断输出不包含开发路径、Cookie、令牌或签名 URL。
 - [ ] 自动更新仍为最后阶段能力；启用前必须单独审核签名、回滚与渠道策略。
 
+## Windows 部署与软件站同步
+
+收到 BDL 部署请求时，等本次 GitHub 正式 Release 公开，在 Windows 发布机运行 `python scripts/sync-software-site.py --tag vX.Y.Z --apply`。将 `vX.Y.Z` 换成本次部署标签。脚本核对标签与 GitHub 最新正式版一致，完成后报告软件站和夸克的同步结果。
+
+- [ ] Windows 同步脚本先从 GitHub、GHFast、GH-Proxy 读取本次标签的 `latest.json` 和五个主安装包，逐个核对大小和 SHA-256。校验失败时，查看命令输出里的线路和文件；可运行 `python scripts/verify-release-channels.py vX.Y.Z` 单独复查。
+- [ ] 只读预检可省略 `--apply`。正式部署通过本机专用发布器及夸克官方 Skill 同步，再读回客户端使用的五个公开下载配置。已同步的版本会直接结束。
+
 ## macOS distribution
 
 - [ ] Apple Silicon 和 Intel DMG 都已从干净系统安装并启动。

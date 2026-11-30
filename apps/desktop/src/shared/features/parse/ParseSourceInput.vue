@@ -6,8 +6,13 @@ import { extractBilibiliInputs } from '../../utils/bilibiliLinks';
 const mode = defineModel<'single' | 'batch'>('mode', { required: true });
 const input = defineModel<string>('input', { required: true });
 const singleInput = defineModel<string>('singleInput', { required: true });
-defineProps<{ busy: boolean; mobile?: boolean }>();
-const emit = defineEmits<{ submit: []; paste: []; singlePaste: [event: ClipboardEvent] }>();
+const props = defineProps<{ busy: boolean; stopping: boolean; mobile?: boolean }>();
+const emit = defineEmits<{ submit: []; stop: []; paste: []; singlePaste: [event: ClipboardEvent] }>();
+const primaryLabel = computed(() => props.stopping && props.busy ? '正在停止…' : props.busy ? '停止解析' : '解析');
+const submit = () => {
+  if (!props.busy) emit('submit');
+  else if (!props.stopping) emit('stop');
+};
 const modeOptions = [
   { label: '视频及所属合集', value: 'batch' },
   { label: '仅当前视频', value: 'single' },
@@ -42,8 +47,8 @@ const paste = (event: ClipboardEvent) => {
   <form
     class="parse-source-input"
     :class="{ 'is-mobile': mobile }"
-    @submit.prevent="emit('submit')"
-    @keydown.ctrl.enter.prevent="emit('submit')"
+    @submit.prevent="submit"
+    @keydown.ctrl.enter.prevent="submit"
   >
     <UTextarea
       v-if="mode === 'batch' && multiline"
@@ -122,10 +127,10 @@ const paste = (event: ClipboardEvent) => {
     <UiButton
       class="source-submit"
       type="submit"
-      :disabled="busy"
-      :aria-label="busy ? '正在解析' : '开始解析'"
+      :disabled="busy && stopping"
+      :aria-label="busy ? primaryLabel : '开始解析'"
     >
-      {{ busy ? '解析中…' : mobile ? '开始解析' : '解析' }}
+      {{ primaryLabel }}
       <UIcon v-if="mobile && !busy" name="i-tabler-arrow-right" class="size-4" aria-hidden="true" />
     </UiButton>
   </form>

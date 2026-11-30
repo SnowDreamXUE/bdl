@@ -1,3 +1,5 @@
+import preparationBlockingCodes from '../../../../../crates/bdl-tauri/src/preparation-blocking-codes.json'
+import { problemMessage } from '../utils/publicError'
 import { defineStore } from 'pinia'
 
 import { commandDiagnostic } from '../utils/commandDiagnostic'
@@ -36,9 +38,6 @@ import { NOTICE_CLEAR_DELAY } from './feedback'
 import { buildBatchSelectionBySource, selectedBatchSourceIds, toggleBatchEntrySelection } from './parseBatch'
 import { selectsWholePosts, selectableParts } from '../features/parse/parseResultTree'
 
-const MAX_BATCH_SOURCES = 20
-const PARSE_CONCURRENCY = 1
-const PACED_PARSE_POLL_INTERVAL_MS = 100
 
 interface BackgroundParseJob {
   sourceId: string
@@ -54,11 +53,19 @@ interface BackgroundParseJob {
   options: CreateTaskOptions
 }
 
+interface SourceOutcome {
+  input: string
+  tree: NormalizedSourceTree | null
+  error: string | null
+  detail: string
+}
+
 interface ParseState {
   operationsBySource: Record<string, string[]>
   sourceEpochById: Record<string, string>
   preparationBySource: Record<string, { total: number; processed: number; failures: Array<{ itemId: string; title: string; message: string; detail?: string; partIds: string[] }> }>
   createGeneration: number
+  stoppedBatchInput: string | null
   backgroundJob: BackgroundParseJob | null
   input: string
   sources: Record<string, NormalizedSourceTree>
@@ -70,7 +77,6 @@ interface ParseState {
   selectionBySource: Record<string, string[]>
   loadingBySource: Record<string, boolean>
   pacedParsingBySource: Record<string, boolean>
-  pacedParsingWaitingBySource: Record<string, boolean>
   pacedParsingStopRequestedBySource: Record<string, boolean>
   errorDetailsBySource: Record<string, string | null>
   errorsBySource: Record<string, string | null>
@@ -96,6 +102,7 @@ export interface CreateTaskOptions {
   outputExtension?: 'mp4' | 'mkv' | 'm4s' | 'mp3'
   subtitleFormat?: SettingsSnapshot['subtitle_format']
   danmakuFormat?: SettingsSnapshot['danmaku_format']
+  namingVersion?: 1 | 2
   namingTemplate?: string
   duplicateNamingStrategy?: SettingsSnapshot['duplicate_naming_strategy']
   archiveAssets?: SettingsSnapshot['archive_assets']
@@ -147,6 +154,7 @@ export const useParseStore = defineStore('parse', {
     operationsBySource: {},
     sourceEpochById: {},
     createGeneration: 0,
+    stoppedBatchInput: null,
     preparationBySource: {},
     backgroundJob: null,
     input: '',
@@ -159,7 +167,6 @@ export const useParseStore = defineStore('parse', {
     selectionBySource: {},
     loadingBySource: {},
     pacedParsingBySource: {},
-    pacedParsingWaitingBySource: {},
     pacedParsingStopRequestedBySource: {},
     errorsBySource: {},
     errorDetailsBySource: {},
@@ -227,6 +234,35 @@ export const useParseStore = defineStore('parse', {
         this.noticeTimer = null
       }
     },
+    async openLibraryVideo(input: string, isCurrent: () => boolean) {
+      const parent = this.activeSource?.source
+      if (!parent || !selectsWholePosts(parent.kind) || this.loadingBySource[parent.id] || this.pacedParsingBySource[parent.id]) return
+      const expandCollection = parent.kind !== 'collection' && parent.kind !== 'series'
+      const generation = this.createGeneration
+      const epoch = this.sourceEpochById[parent.id]
+      const operation = this.beginOperation(parent.id)
+      this.loadingBySource[parent.id] = true
+      this.clearNotice()
+      try {
+        const tree = await parseCreateSource({ input, fetch_streams: false, expand_video_collection: expandCollection }, operation)
+        if (!isCurrent() || !this.ownsSource(parent.id, generation, epoch) || this.activeSourceId !== parent.id) return
+        this.upsertSource(tree)
+        this.activeSourceId = tree.source.id
+        if (expandCollection && tree.source.kind === 'video') this.setNotice('该视频没有所属合集。', 'info')
+        else this.clearNotice()
+        return tree
+      } catch (error) {
+        if (isCurrent() && this.activeSourceId === parent.id && this.ownsSource(parent.id, generation, epoch) && !this.pacedParsingStopRequestedBySource[parent.id]) {
+          this.setNotice(errorMessage(error), 'danger', undefined, commandDiagnostic(error, `操作: 解析内容库视频\n来源: ${input}`))
+        }
+      } finally {
+        this.endOperation(parent.id, operation)
+        if (this.ownsSource(parent.id, generation, epoch)) {
+          this.loadingBySource[parent.id] = false
+          this.pacedParsingStopRequestedBySource[parent.id] = false
+        }
+      }
+    },
     async createSource(input?: string, options: { singleVideo?: boolean; expandVideoCollection?: boolean } = {}): Promise<boolean> {
       const inputs = splitParseInputs(input ?? this.input)
 
@@ -240,34 +276,48 @@ export const useParseStore = defineStore('parse', {
         return false
       }
 
-      if (inputs.length > MAX_BATCH_SOURCES) {
-        this.setNotice(`一次最多解析 ${MAX_BATCH_SOURCES} 个链接`, 'warning')
-        return false
-      }
-
+      const resuming = !options.singleVideo && this.stoppedBatchInput === inputs.join('\n')
+      const previousEntries = resuming ? this.batchEntries : []
+      const previousSelection = new Set(this.selectedBatchEntryIds)
+      this.stoppedBatchInput = null
+      this.pacedParsingStopRequestedBySource.__create__ = false
       const generation = ++this.createGeneration
-      const batch = inputs.length > 1
+      const batch = resuming || inputs.length > 1
       this.loadingBySource.__create__ = true
       try {
-        const outcomes = await mapWithConcurrency(inputs, PARSE_CONCURRENCY, async (sourceInput) => {
-          if (generation !== this.createGeneration) return { input: sourceInput, tree: null, error: '解析已停止', detail: '' }
-          const operationId = this.beginOperation("__create__")
+        const outcomes: SourceOutcome[] = []
+        while (outcomes.length < inputs.length && !this.pacedParsingStopRequestedBySource.__create__) {
+          if (generation !== this.createGeneration) return false
+          const sourceInput = inputs[outcomes.length]
+          const operationId = this.beginOperation('__create__')
           try {
             const tree = await parseCreateSource({
               input: sourceInput,
               fetch_streams: false,
               expand_video_collection: !batch && !options.singleVideo && options.expandVideoCollection !== false,
             }, operationId)
-            return { input: sourceInput, tree, error: null, detail: '' }
+            outcomes.push({ input: sourceInput, tree, error: null, detail: '' })
           } catch (error) {
-            return { input: sourceInput, tree: null, error: errorMessage(error), detail: commandDiagnostic(error, `操作: 解析链接\n来源: ${sourceInput}`) }
-          } finally { this.endOperation("__create__", operationId) }
-        })
+            const cancelled = error != null && typeof error === 'object' && 'code' in error && error.code === 'parse_cancelled'
+            if (!this.pacedParsingStopRequestedBySource.__create__ || !cancelled) {
+              outcomes.push({
+                input: sourceInput,
+                tree: null,
+                error: errorMessage(error),
+                detail: commandDiagnostic(error, `操作: 解析链接\n来源: ${sourceInput}`),
+              })
+            }
+          } finally { this.endOperation('__create__', operationId) }
+        }
         if (generation !== this.createGeneration) {
           return false
         }
         const failures = outcomes.filter((outcome) => !outcome.tree)
         const validOutcomes: Array<(typeof outcomes)[number] & { tree: NormalizedSourceTree }> = []
+        for (const entry of previousEntries) {
+          const tree = this.sources[entry.sourceId]
+          if (tree) validOutcomes.push({ input: entry.input, tree, error: null, detail: '' })
+        }
         for (const outcome of outcomes) {
           if (!outcome.tree) continue
           if ((batch || options.singleVideo) && outcome.tree.source.kind !== 'video') {
@@ -278,6 +328,7 @@ export const useParseStore = defineStore('parse', {
         }
         const trees = uniqueSourceTrees(validOutcomes.map((outcome) => outcome.tree))
         if (trees.length === 0) {
+          if (this.pacedParsingStopRequestedBySource.__create__ && failures.length === 0) return false
           this.setNotice(failures[0]?.error ?? '解析失败', 'danger', undefined, failures.map((failure) => failure.detail).filter(Boolean).join('\n\n'))
           return false
         }
@@ -289,8 +340,11 @@ export const useParseStore = defineStore('parse', {
           if (generation !== this.createGeneration) return false
         }
 
+        if (generation !== this.createGeneration) return false
         for (const tree of trees) {
           const sourceId = tree.source.id
+          this.loadingBySource[sourceId] = false
+          this.pacedParsingBySource[sourceId] = false
           this.sources[sourceId] = tree
           this.sourceEpochById[sourceId] = crypto.randomUUID()
           this.errorsBySource[sourceId] = null
@@ -319,9 +373,11 @@ export const useParseStore = defineStore('parse', {
                 : []
             })
           : []
-        this.selectedBatchEntryIds = this.batchEntries.map((entry) => entry.id)
+        const unselectedInputs = new Set(previousEntries.filter(entry => !previousSelection.has(entry.id)).map(entry => entry.input))
+        this.selectedBatchEntryIds = this.batchEntries.filter(entry => !unselectedInputs.has(entry.input)).map(entry => entry.id)
         this.syncBatchSelection()
-        if (!options.singleVideo) this.input = failures.map((failure) => failure.input).join('\n')
+        if (!options.singleVideo) this.input = [...failures.map((failure) => failure.input), ...inputs.slice(outcomes.length)].join('\n')
+        if (batch && this.pacedParsingStopRequestedBySource.__create__ && this.input) this.stoppedBatchInput = this.input
         if (failures.length > 0) {
           this.setNotice(`已解析 ${validOutcomes.length} 个链接，${failures.length} 个失败已保留`, 'warning', undefined, failures.map((failure) => failure.detail).filter(Boolean).join('\n\n'))
         } else {
@@ -330,24 +386,6 @@ export const useParseStore = defineStore('parse', {
         return true
       } finally {
         if (generation === this.createGeneration) this.loadingBySource.__create__ = false
-      }
-    },
-    async loadMore(sourceId: string) {
-      if (!this.sources[sourceId] || this.loadingBySource[sourceId]) return
-      const generation = this.createGeneration
-      const epoch = this.sourceEpochById[sourceId]
-      const operationId = this.beginOperation(sourceId)
-      const snapshot = cloneTree(this.sources[sourceId])
-      this.pacedParsingStopRequestedBySource[sourceId] = false
-      this.loadingBySource[sourceId] = true
-      try {
-        const tree = await parseLoadMore({ source_id: sourceId, snapshot, operation_id: operationId })
-        if (this.ownsSource(sourceId, generation, epoch)) this.upsertSource(tree)
-      } catch (error) {
-        if (this.ownsSource(sourceId, generation, epoch) && !this.pacedParsingStopRequestedBySource[sourceId]) this.recordSourceFailure(sourceId, error)
-      } finally {
-        this.endOperation(sourceId, operationId)
-        if (this.ownsSource(sourceId, generation, epoch)) this.loadingBySource[sourceId] = false
       }
     },
     async loadPage(sourceId: string, pageNumber: number): Promise<string[] | null> {
@@ -371,41 +409,29 @@ export const useParseStore = defineStore('parse', {
         if (this.ownsSource(sourceId, generation, epoch)) this.loadingBySource[sourceId] = false
       }
     },
-    async loadChunk(sourceId: string, chunkSize: number): Promise<boolean> {
+    async loadNextPage(sourceId: string): Promise<boolean> {
       const current = this.sources[sourceId]
       if (!current?.source.has_more || this.loadingBySource[sourceId]) return false
-      const generation = this.createGeneration
       const epoch = this.sourceEpochById[sourceId]
-      const owns = () => this.ownsSource(sourceId, generation, epoch)
-      const loadedBefore = current.source.loaded_count
-      const pageNumber = (tree: NormalizedSourceTree) => tree.groups.find(group => group.page)?.page?.page_number
-      const startingPage = pageNumber(current)
-      const limit = loadedBefore + Math.max(1, Math.floor(chunkSize))
-      if (!this.pacedParsingBySource[sourceId]) this.pacedParsingStopRequestedBySource[sourceId] = false
+      const operationId = this.beginOperation(sourceId)
       this.loadingBySource[sourceId] = true
       this.errorsBySource[sourceId] = null
       this.errorDetailsBySource[sourceId] = null
       try {
-        while (owns() && this.sources[sourceId]?.source.has_more && this.sources[sourceId].source.loaded_count < limit) {
-          if (this.pacedParsingStopRequestedBySource[sourceId]) break
-          const before = this.sources[sourceId].source.loaded_count
-          const pageBefore = pageNumber(this.sources[sourceId])
-          const operationId = this.beginOperation(sourceId)
-          let tree: NormalizedSourceTree
-          try { tree = await parseLoadMore({ source_id: sourceId, snapshot: cloneTree(this.sources[sourceId]), operation_id: operationId }) }
-          finally { this.endOperation(sourceId, operationId) }
-          if (!owns()) break
-          this.upsertSource(tree)
-          if (tree.source.loaded_count <= before && pageNumber(tree) === pageBefore) break
-          if (chunkSize === 1) break
+        const tree = await parseLoadMore({ source_id: sourceId, snapshot: cloneTree(current), operation_id: operationId })
+        if (this.sourceEpochById[sourceId] !== epoch) return false
+        const pageNumber = (source: NormalizedSourceTree) => source.groups.find(group => group.page)?.page?.page_number
+        if (tree.source.has_more && tree.source.loaded_count <= current.source.loaded_count && pageNumber(tree) === pageNumber(current)) {
+          throw new Error('来源未返回下一页，已保留当前解析结果。')
         }
-        return owns() && (this.sources[sourceId].source.loaded_count > loadedBefore
-          || pageNumber(this.sources[sourceId]) !== startingPage)
+        this.upsertSource(tree)
+        return true
       } catch (error) {
-        if (owns() && !this.pacedParsingStopRequestedBySource[sourceId]) this.recordSourceFailure(sourceId, error)
+        if (this.sourceEpochById[sourceId] === epoch && !this.pacedParsingStopRequestedBySource[sourceId]) this.recordSourceFailure(sourceId, error)
         return false
       } finally {
-        if (owns()) this.loadingBySource[sourceId] = false
+        this.endOperation(sourceId, operationId)
+        if (this.sourceEpochById[sourceId] === epoch) this.loadingBySource[sourceId] = false
       }
     },
     async prepareLoadedVideos(sourceId: string, mode: 'selected' | 'next' | 'all' | 'retry', batchSize = 50) {
@@ -451,7 +477,7 @@ export const useParseStore = defineStore('parse', {
             const message = errorMessage(error)
             progress.failures = progress.failures.filter(failure => failure.itemId !== target.itemId)
             progress.failures.push({ ...target, message, detail: commandDiagnostic(error, `操作: 解析视频\n来源: ${source.source.title}\n视频: ${target.title}`) })
-            if (shouldStopBackgroundParsing(errorCause(error))) {
+            if (shouldStopBackgroundParsing(error)) {
               this.recordSourceFailure(sourceId, error)
               progress.processed++
               break
@@ -491,7 +517,7 @@ export const useParseStore = defineStore('parse', {
           downloadDir: defaults.download_dir ?? 'downloads', archiveMode: defaults.archive_mode,
           mediaMode: defaults.media_mode,
           downloadPresetId: defaults.selected_download_preset,
-          outputExtension: defaults.media_mode === 'audio_only' ? defaults.audio_output_format : defaults.output_extension, namingTemplate: defaults.naming_template,
+          outputExtension: defaults.media_mode === 'audio_only' ? defaults.audio_output_format : defaults.output_extension, namingTemplate: defaults.naming_template, namingVersion: defaults.naming_template_version,
           subtitleFormat: defaults.subtitle_format, danmakuFormat: defaults.danmaku_format,
           duplicateNamingStrategy: defaults.duplicate_naming_strategy, archiveAssets: defaults.archive_assets,
           retainRawStreams: defaults.retain_raw_streams, embedCover: defaults.embed_cover,
@@ -558,7 +584,7 @@ export const useParseStore = defineStore('parse', {
             job.failures = job.failures.filter(failure => !processed.has(failure.partId))
             for (const { part_id: partId, error } of result.failures) {
               const title = parts.get(partId)?.part.title ?? previousFailures.get(partId)?.title ?? partId
-              job.failures.push({ partId, title, message: error.message, detail: commandDiagnostic(error, `来源: ${source.source.title}\n条目: ${title}`) })
+              job.failures.push({ partId, title, message: problemMessage(error), detail: commandDiagnostic(error, `来源: ${source.source.title}\n条目: ${title}`) })
             }
             for (const id of processed) {
               done.add(id)
@@ -573,7 +599,7 @@ export const useParseStore = defineStore('parse', {
             if (result.blocked) throw result.blocked
           }
           if (retryFailed || stopped() || !this.sources[sourceId]?.source.has_more) break
-          const progressed = await this.loadChunk(sourceId, 1)
+          const progressed = await this.loadNextPage(sourceId)
           if (!progressed && !stopped()) throw Object.assign(new Error(this.errorsBySource[sourceId] ?? '没有加载到更多内容，已停止添加'), { detail: this.errorDetailsBySource[sourceId] })
         }
         const remaining = retryFailed && this.sources[sourceId] && (this.sources[sourceId].source.has_more || collectPartIds(this.sources[sourceId]).some((id) => !done.has(id)))
@@ -592,46 +618,23 @@ export const useParseStore = defineStore('parse', {
         this.loadingBySource[sourceId] = false
       }
     },
-    async parseAllPaced(sourceId: string, chunkSize = 50, delayMs = 0): Promise<PacedParsingResult> {
-      const source = this.sources[sourceId]
-      if (!source?.source.has_more) return 'completed'
-      if (this.pacedParsingBySource[sourceId]) return 'stopped'
-      const generation = this.createGeneration
+    async parseAllPages(sourceId: string): Promise<PacedParsingResult> {
+      if (!this.sources[sourceId]?.source.has_more) return 'completed'
+      if (this.pacedParsingBySource[sourceId] || this.loadingBySource[sourceId]) return 'stopped'
       const epoch = this.sourceEpochById[sourceId]
-      const owns = () => this.ownsSource(sourceId, generation, epoch)
-
       this.pacedParsingBySource[sourceId] = true
-      this.pacedParsingWaitingBySource[sourceId] = false
       this.pacedParsingStopRequestedBySource[sourceId] = false
       try {
-        while (owns() && this.sources[sourceId]?.source.has_more) {
-          if (this.pacedParsingStopRequestedBySource[sourceId]) {
-            return 'stopped'
-          }
-
-          const progressed = await this.loadChunk(sourceId, chunkSize)
-          if (!owns()) return 'stopped'
-          if (!progressed) {
-            return this.pacedParsingStopRequestedBySource[sourceId] ? 'stopped' : this.sources[sourceId]?.source.has_more ? 'failed' : 'completed'
-          }
-          if (!this.sources[sourceId]?.source.has_more) break
-
-          this.pacedParsingWaitingBySource[sourceId] = true
-          const shouldContinue = await waitForPacedParsing(delayMs, () =>
-            !owns() || Boolean(this.pacedParsingStopRequestedBySource[sourceId]),
-          )
-          this.pacedParsingWaitingBySource[sourceId] = false
-          if (!shouldContinue) {
-            return 'stopped'
-          }
+        while (this.sources[sourceId]?.source.has_more) {
+          const loaded = await this.loadNextPage(sourceId)
+          if (this.sourceEpochById[sourceId] !== epoch || this.pacedParsingStopRequestedBySource[sourceId]) return 'stopped'
+          if (!loaded) return 'failed'
         }
-
-        return owns() ? 'completed' : 'stopped'
+        return 'completed'
       } finally {
-        if (owns()) {
-        this.pacedParsingBySource[sourceId] = false
-        this.pacedParsingWaitingBySource[sourceId] = false
-        this.pacedParsingStopRequestedBySource[sourceId] = false
+        if (this.sourceEpochById[sourceId] === epoch) {
+          this.pacedParsingBySource[sourceId] = false
+          this.pacedParsingStopRequestedBySource[sourceId] = false
         }
       }
     },
@@ -644,6 +647,7 @@ export const useParseStore = defineStore('parse', {
     async clearWorkspace(reason: ParseCancelReason = 'workspace_cleared') {
       if (this.backgroundJob?.status === 'running') { this.setNotice('还有内容正在添加，请先停止添加。', 'warning'); return }
       this.createGeneration++
+      this.stoppedBatchInput = null
       const stopping = Object.keys(this.operationsBySource).map(id => this.stopPacedParsing(id, reason))
       this.input = ''
       this.clearNotice()
@@ -660,7 +664,6 @@ export const useParseStore = defineStore('parse', {
       this.selectionBySource = {}
       this.loadingBySource = {}
       this.pacedParsingBySource = {}
-      this.pacedParsingWaitingBySource = {}
       this.pacedParsingStopRequestedBySource = {}
       this.errorsBySource = {}
       this.errorDetailsBySource = {}
@@ -679,7 +682,6 @@ export const useParseStore = defineStore('parse', {
       delete this.errorsBySource[sourceId]
       delete this.errorDetailsBySource[sourceId]
       delete this.pacedParsingBySource[sourceId]
-      delete this.pacedParsingWaitingBySource[sourceId]
       delete this.pacedParsingStopRequestedBySource[sourceId]
       this.sourceOrder = this.sourceOrder.filter(id => id !== sourceId)
       this.batchEntries = this.batchEntries.filter(entry => entry.sourceId !== sourceId)
@@ -883,7 +885,7 @@ export const useParseStore = defineStore('parse', {
           } catch (error) {
             const message = errorMessage(error)
             aggregate.failedSourceIds.push(sourceId)
-            aggregate.failures.push({ sourceId, message, stopBackground: shouldStopBackgroundParsing(errorCause(error)), detail: commandDiagnostic(error, failureContext) })
+            aggregate.failures.push({ sourceId, message, stopBackground: shouldStopBackgroundParsing(error), detail: commandDiagnostic(error, failureContext) })
           }
         }
 
@@ -981,6 +983,7 @@ const taskRequest = (
     part_ids: partIds,
     output_dir: downloadDir || undefined,
     document_tree_output: documentTreeOutput ?? undefined,
+    naming_template_version: options.namingVersion ?? saved.naming_template_version ?? 2,
     naming_template: options.namingTemplate ?? saved.naming_template,
     duplicate_naming_strategy: options.duplicateNamingStrategy ?? saved.duplicate_naming_strategy,
     ...(options.downloadPresetId
@@ -1012,16 +1015,6 @@ export const collectPartIds = (tree: NormalizedSourceTree): string[] =>
 
 const uniquePartIds = (partIds: string[]): string[] => Array.from(new Set(partIds))
 
-const waitForPacedParsing = async (delayMs: number, stopRequested: () => boolean): Promise<boolean> => {
-  const deadline = Date.now() + Math.max(0, delayMs)
-  while (Date.now() < deadline) {
-    if (stopRequested()) return false
-    const waitMs = Math.min(PACED_PARSE_POLL_INTERVAL_MS, deadline - Date.now())
-    await new Promise<void>((resolve) => window.setTimeout(resolve, waitMs))
-  }
-  return !stopRequested()
-}
-
 const uniqueSourceTrees = (trees: NormalizedSourceTree[]): NormalizedSourceTree[] => {
   const seen = new Set<string>()
   return trees.filter((tree) => {
@@ -1042,24 +1035,6 @@ const batchPart = (tree: NormalizedSourceTree, input: string): NormalizedPart | 
   const requestedPart = /[?&]p=(\d+)/i.exec(input)?.[1]
   const requestedIndex = requestedPart ? Number.parseInt(requestedPart, 10) - 1 : 0
   return parts[requestedIndex] ?? parts[0]
-}
-
-const mapWithConcurrency = async <Input, Output>(
-  inputs: Input[],
-  concurrency: number,
-  mapper: (input: Input) => Promise<Output>,
-): Promise<Output[]> => {
-  const results = new Array<Output>(inputs.length)
-  let nextIndex = 0
-  const workers = Array.from({ length: Math.min(concurrency, inputs.length) }, async () => {
-    while (nextIndex < inputs.length) {
-      const index = nextIndex
-      nextIndex += 1
-      results[index] = await mapper(inputs[index])
-    }
-  })
-  await Promise.all(workers)
-  return results
 }
 
 const splitParseInputs = (input: string): string[] =>
@@ -1110,10 +1085,17 @@ const errorCause = (error: unknown): string => {
   return `${errorMessage(error)}${typeof detail === 'string' ? `\n${detail}` : ''}`
 }
 
-const shouldStopBackgroundParsing = (message: string): boolean => {
+const shouldStopBackgroundParsing = (error: unknown): boolean => {
+  if (error && typeof error === 'object' && 'problem' in error) {
+    const problem = error.problem
+    if (problem && typeof problem === 'object' && 'code' in problem && typeof problem.code === 'string') {
+      return preparationBlockingCodes.includes(problem.code)
+    }
+  }
+  const message = errorCause(error)
   // Content titles may themselves contain restriction words or HTTP-like numbers.
   if (message.startsWith('planning error:') && /缺少(?:视频|音频)流|没有符合.*偏好|没有可用的 SDR/.test(message)) return false
   const code = classifyFailure(message)?.code
-  if (code && ['file_not_found', 'file_path_invalid', 'file_access_denied', 'file_read_only', 'disk_full', 'local_io_failed', 'database_error', 'data_format_error', 'bilibili_request_failed', 'network_request_failed', 'network_timeout', 'parse_cancelled'].includes(code)) return true
+  if (code && ['file_not_found', 'file_path_invalid', 'file_access_denied', 'file_read_only', 'disk_full', 'local_io_failed', 'database_error', 'data_format_error', 'bilibili_request_failed', 'network_request_failed', 'network_timeout', 'parse_cancelled', 'login_required', 'source_rate_limited', 'source_verification_required', 'source_access_restricted', 'remote_forbidden'].includes(code)) return true
   return /(?:^|[^\d])(?:-352|-412|-509|-799|401|403|412|429)(?:[^\d]|$)|限流|验证|风控|captcha|too many requests|解析已因|源站限制|登录状态可能已失效|storage error|io error|platform error|保存目录|磁盘|空间不足|后台创建下载任务失败/i.test(message)
 }

@@ -75,6 +75,30 @@ fn task_storage_reloads_task_with_resources_after_reopen() -> BdlResult<()> {
     let tasks = storage.load_tasks()?;
 
     assert_eq!(tasks, vec![task]);
+    drop(storage);
+
+    let mut queued = tasks.into_iter().next().unwrap();
+    queued.status = TaskStatus::MuxQueued;
+    for resource in &mut queued.resources {
+        resource.status = ResourceStatus::Completed;
+    }
+    TaskStorage::open(&fixture.db_path)?.save_task(&queued)?;
+    let db = rusqlite::Connection::open(&fixture.db_path)?;
+    let disk_status = || {
+        db.query_row("SELECT status FROM tasks", [], |row| {
+            row.get::<_, String>(0)
+        })
+    };
+    assert_eq!(disk_status()?, r#""downloading""#);
+    db.execute("UPDATE tasks SET status = ?1", [r#""mux_queued""#])?;
+    drop(db);
+
+    let restored = TaskStorage::open(&fixture.db_path)?.load_tasks()?;
+    assert_eq!(restored[0].status, TaskStatus::Downloading);
+    assert_eq!(restored[0].resources, queued.resources);
+    let db = rusqlite::Connection::open(&fixture.db_path)?;
+    let migrated: String = db.query_row("SELECT status FROM tasks", [], |row| row.get(0))?;
+    assert_eq!(migrated, r#""downloading""#);
     Ok(())
 }
 
@@ -140,12 +164,14 @@ fn task_storage_reloads_task_logs_after_reopen() -> BdlResult<()> {
         "开始下载任务",
         &(now - Duration::seconds(1)).to_rfc3339(),
     );
-    let second = sample_log(
+    let mut second = sample_log(
         &task.id,
         QueueLogLevel::Error,
         "fetch error: HTTP 403",
         &now.to_rfc3339(),
     );
+
+    second.problem = Some(bdl_core::public_error::ErrorCode::DownloadForbidden.into());
 
     {
         let mut storage = TaskStorage::open(&fixture.db_path)?;
@@ -434,6 +460,7 @@ fn sample_log(
     created_at: &str,
 ) -> QueueLogEntry {
     QueueLogEntry {
+        problem: None,
         task_id: task_id.to_owned(),
         level,
         message: message.to_owned(),

@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 
 use crate::account::{AccountSummary, redact_sensitive};
 use crate::error::{BdlError, BdlResult, IoResultExt};
-use crate::queue::{DownloadResource, DownloadTask, QueueLogEntry, QueueLogLevel};
+use crate::queue::{DownloadResource, DownloadTask, QueueLogEntry, QueueLogLevel, TaskStatus};
 
 const MAX_COMPLETION_ERROR_SUMMARY_CHARS: usize = 2000;
 const TASK_LOG_RETENTION_DAYS: i64 = 30;
@@ -16,6 +16,7 @@ const MAX_OPERATION_ERRORS: usize = 200;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OperationErrorRecord {
+    pub problem: Option<crate::public_error::PublicError>,
     pub id: i64,
     pub command: String,
     pub code: String,
@@ -67,8 +68,8 @@ impl TaskStorage {
             error.with_context(format!("[stage=database_schema] path={}", path.display()))
         })?;
 
-        let mut storage = Self { conn };
-        storage.prune_expired_task_logs()?;
+        let storage = Self { conn };
+        prune_expired_task_logs(&storage.conn)?;
         prune_operation_errors(&storage.conn)?;
         prune_preparation_records(&storage.conn)?;
         Ok(storage)
@@ -90,12 +91,22 @@ impl TaskStorage {
         record: &serde_json::Value,
     ) -> BdlResult<()> {
         let tx = self.conn.transaction()?;
+        Self::write_preparation_record(&tx, id, status, record)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_preparation_record(
+        tx: &Transaction<'_>,
+        id: &str,
+        status: &str,
+        record: &serde_json::Value,
+    ) -> BdlResult<()> {
         tx.execute(
             "INSERT INTO task_preparations (id, status, record, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET status=excluded.status, record=excluded.record, updated_at=excluded.updated_at",
             params![id, status, serde_json::to_string(record)?, Utc::now().to_rfc3339()],
         )?;
-        prune_preparation_records(&tx)?;
-        tx.commit()?;
+        prune_preparation_records(tx)?;
         Ok(())
     }
 
@@ -115,6 +126,7 @@ impl TaskStorage {
 
     pub fn append_operation_error(
         &mut self,
+        problem: Option<&crate::public_error::PublicError>,
         command: &str,
         code: &str,
         message: &str,
@@ -123,9 +135,9 @@ impl TaskStorage {
     ) -> BdlResult<i64> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO operation_errors (command, code, message, detail, environment, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO operation_errors (command, code, message, detail, environment, created_at, problem) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![redact_sensitive(command), redact_sensitive(code), redact_sensitive(message),
-                detail.map(crate::account::redact_diagnostic), serde_json::to_string(environment)?, Utc::now().to_rfc3339()],
+                detail.map(crate::account::redact_diagnostic), serde_json::to_string(environment)?, Utc::now().to_rfc3339(), problem.map(serialize_json).transpose()?],
         )?;
         let id = tx.last_insert_rowid();
         prune_operation_errors(&tx)?;
@@ -135,7 +147,7 @@ impl TaskStorage {
 
     pub fn operation_errors(&self, limit: usize) -> BdlResult<Vec<OperationErrorRecord>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, command, code, message, detail, environment, created_at FROM operation_errors ORDER BY id DESC LIMIT ?1",
+            "SELECT id, command, code, message, detail, environment, created_at, problem FROM operation_errors ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = statement.query_map([limit.min(MAX_OPERATION_ERRORS) as i64], |row| {
             Ok((
@@ -146,11 +158,13 @@ impl TaskStorage {
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
             ))
         })?;
         rows.map(|row| {
-            let (id, command, code, message, detail, environment, created_at) = row?;
+            let (id, command, code, message, detail, environment, created_at, problem) = row?;
             Ok(OperationErrorRecord {
+                problem: problem.as_deref().map(deserialize_json).transpose()?,
                 id,
                 command,
                 code,
@@ -165,7 +179,7 @@ impl TaskStorage {
 
     pub fn operation_error_usage(&self) -> BdlResult<(u64, u64)> {
         Ok(self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(CAST(command || code || message || COALESCE(detail, '') || environment AS BLOB))), 0) FROM operation_errors",
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(command || code || message || COALESCE(detail, '') || environment || COALESCE(problem, '') AS BLOB))), 0) FROM operation_errors",
             [], |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
     }
@@ -222,6 +236,50 @@ impl TaskStorage {
         &mut self,
         previous: &[DownloadTask],
         next: &[DownloadTask],
+    ) -> BdlResult<()> {
+        self.transact_queue_changes(previous, next, |_| Ok(()))
+    }
+
+    pub fn apply_queue_failure(
+        &mut self,
+        previous: &[DownloadTask],
+        next: &[DownloadTask],
+        failure: &QueueLogEntry,
+    ) -> BdlResult<()> {
+        self.transact_queue_changes(previous, next, |tx| append_task_log_in_tx(tx, failure))
+    }
+
+    pub fn apply_queue_completion(
+        &mut self,
+        previous: &[DownloadTask],
+        next: &[DownloadTask],
+        completed: &DownloadTask,
+    ) -> BdlResult<()> {
+        let logs = self.load_task_logs(&completed.id, MAX_TASK_LOGS_PER_TASK)?;
+        self.transact_queue_changes(previous, next, |tx| {
+            Self::write_completed_record(tx, completed, &logs)?;
+            Ok(())
+        })
+    }
+
+    pub fn apply_queue_preparation(
+        &mut self,
+        previous: &[DownloadTask],
+        next: &[DownloadTask],
+        id: &str,
+        status: &str,
+        record: &serde_json::Value,
+    ) -> BdlResult<()> {
+        self.transact_queue_changes(previous, next, |tx| {
+            Self::write_preparation_record(tx, id, status, record)
+        })
+    }
+
+    fn transact_queue_changes(
+        &mut self,
+        previous: &[DownloadTask],
+        next: &[DownloadTask],
+        finish: impl FnOnce(&Transaction<'_>) -> BdlResult<()>,
     ) -> BdlResult<()> {
         let old: std::collections::HashMap<_, _> = previous
             .iter()
@@ -319,6 +377,7 @@ impl TaskStorage {
                 save_task_in_tx(&tx, task, order)?;
             }
         }
+        finish(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -384,8 +443,16 @@ impl TaskStorage {
         task: &DownloadTask,
         logs: &[QueueLogEntry],
     ) -> BdlResult<CompletedRecord> {
+        Self::write_completed_record(&self.conn, task, logs)
+    }
+
+    fn write_completed_record(
+        conn: &Connection,
+        task: &DownloadTask,
+        logs: &[QueueLogEntry],
+    ) -> BdlResult<CompletedRecord> {
         let record = completed_record_from_task(task, logs, Utc::now().to_rfc3339());
-        self.conn.execute(
+        conn.execute(
             r#"
             INSERT INTO history (
                 id,
@@ -469,6 +536,17 @@ impl TaskStorage {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn completed_queue_times(&self) -> BdlResult<std::collections::HashMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tasks.id, MAX(history.completed_at)
+             FROM tasks JOIN history ON history.task_id = tasks.id
+             WHERE tasks.status = '\"completed\"'
+             GROUP BY tasks.id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn save_account_summary(&mut self, account: &AccountSummary) -> BdlResult<()> {
         self.conn.execute(
             r#"
@@ -503,26 +581,16 @@ impl TaskStorage {
     }
 
     pub fn append_task_log(&mut self, entry: &QueueLogEntry) -> BdlResult<()> {
-        self.conn.execute(
-            r#"
-            INSERT INTO task_logs (task_id, level, message, created_at)
-            VALUES (?1, ?2, ?3, ?4)
-            "#,
-            params![
-                entry.task_id.as_str(),
-                serialize_json(&entry.level)?,
-                entry.message.as_str(),
-                entry.created_at.as_str(),
-            ],
-        )?;
-        self.prune_task_logs(entry.task_id.as_str())?;
+        let tx = self.conn.transaction()?;
+        append_task_log_in_tx(&tx, entry)?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn load_task_logs(&self, task_id: &str, limit: usize) -> BdlResult<Vec<QueueLogEntry>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
-            "SELECT task_id, level, message, created_at
+            "SELECT task_id, level, message, created_at, problem
              FROM task_logs
              WHERE task_id = ?1
              ORDER BY id DESC
@@ -530,6 +598,7 @@ impl TaskStorage {
         )?;
         let log_rows = stmt.query_map(params![task_id, limit], |row| {
             Ok(TaskLogRow {
+                problem_json: row.get(4)?,
                 task_id: row.get(0)?,
                 level_json: row.get(1)?,
                 message: row.get(2)?,
@@ -541,6 +610,11 @@ impl TaskStorage {
         for log_row in log_rows {
             let log_row = log_row?;
             logs.push(QueueLogEntry {
+                problem: log_row
+                    .problem_json
+                    .as_deref()
+                    .map(deserialize_json)
+                    .transpose()?,
                 task_id: log_row.task_id,
                 level: deserialize_json(&log_row.level_json)?,
                 message: log_row.message,
@@ -592,7 +666,7 @@ impl TaskStorage {
     pub fn task_log_usage(&self) -> BdlResult<(u64, u64, u64)> {
         let (operations, operation_bytes) = self.operation_error_usage()?;
         let (count, bytes, cleanable): (u64, u64, u64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(CAST(message AS BLOB))), 0),
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(message || COALESCE(problem, '') AS BLOB))), 0),
                     COALESCE(SUM(CASE WHEN tasks.status IN ('\"completed\"', '\"failed\"', '\"cancelled\"') THEN 1 ELSE 0 END), 0)
              FROM task_logs JOIN tasks ON tasks.id = task_logs.task_id",
             [],
@@ -628,36 +702,39 @@ impl TaskStorage {
             task_ids,
         })
     }
+}
 
-    fn prune_expired_task_logs(&mut self) -> BdlResult<()> {
-        let cutoff = (Utc::now() - Duration::days(TASK_LOG_RETENTION_DAYS)).to_rfc3339();
-        self.conn.execute(
-            "DELETE FROM task_logs WHERE datetime(created_at) < datetime(?1)",
-            [cutoff],
-        )?;
-        Ok(())
-    }
-
-    fn prune_task_logs(&mut self, task_id: &str) -> BdlResult<()> {
-        self.prune_expired_task_logs()?;
-
-        let max_logs = i64::try_from(MAX_TASK_LOGS_PER_TASK).unwrap_or(i64::MAX);
-        self.conn.execute(
-            r#"
-            DELETE FROM task_logs
-            WHERE task_id = ?1
-              AND id NOT IN (
-                SELECT id
-                FROM task_logs
-                WHERE task_id = ?1
-                ORDER BY id DESC
-                LIMIT ?2
-              )
+fn append_task_log_in_tx(tx: &Transaction<'_>, entry: &QueueLogEntry) -> BdlResult<()> {
+    tx.execute(
+        r#"
+            INSERT INTO task_logs (task_id, level, message, created_at, problem)
+            VALUES (?1, ?2, ?3, ?4, ?5)
             "#,
-            params![task_id, max_logs],
-        )?;
-        Ok(())
-    }
+        params![
+            entry.task_id.as_str(),
+            serialize_json(&entry.level)?,
+            entry.message.as_str(),
+            entry.created_at.as_str(),
+            entry.problem.as_ref().map(serialize_json).transpose()?,
+        ],
+    )?;
+    prune_expired_task_logs(tx)?;
+    tx.execute(
+        "DELETE FROM task_logs WHERE task_id = ?1 AND id <= (
+                SELECT id FROM task_logs WHERE task_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2
+            )",
+        params![entry.task_id, MAX_TASK_LOGS_PER_TASK as i64],
+    )?;
+    Ok(())
+}
+
+fn prune_expired_task_logs(conn: &Connection) -> BdlResult<()> {
+    let cutoff = (Utc::now() - Duration::days(TASK_LOG_RETENTION_DAYS)).to_rfc3339();
+    conn.execute(
+        "DELETE FROM task_logs WHERE datetime(created_at) < datetime(?1)",
+        [cutoff],
+    )?;
+    Ok(())
 }
 
 fn prune_preparation_records(conn: &Connection) -> BdlResult<()> {
@@ -698,6 +775,7 @@ struct ResourceRow {
 }
 
 struct TaskLogRow {
+    problem_json: Option<String>,
     task_id: String,
     level_json: String,
     message: String,
@@ -793,6 +871,13 @@ fn run_migrations(conn: &Connection) -> BdlResult<()> {
             summary TEXT NOT NULL,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE INDEX IF NOT EXISTS tasks_sort_order ON tasks(sort_order);
+        CREATE INDEX IF NOT EXISTS resources_task_order ON resources(task_id, sort_order);
+        CREATE INDEX IF NOT EXISTS segments_resource ON segments(resource_id);
+        CREATE INDEX IF NOT EXISTS task_logs_task_id ON task_logs(task_id, id);
+        CREATE INDEX IF NOT EXISTS task_logs_created_at ON task_logs(datetime(created_at));
+        CREATE INDEX IF NOT EXISTS history_task_id ON history(task_id);
         "#,
     )?;
     add_column_if_missing(
@@ -840,7 +925,16 @@ fn run_migrations(conn: &Connection) -> BdlResult<()> {
         "container",
         "container TEXT NOT NULL DEFAULT 'unknown'",
     )?;
+    add_column_if_missing(conn, "task_logs", "problem", "problem TEXT")?;
+    add_column_if_missing(conn, "operation_errors", "problem", "problem TEXT")?;
     add_column_if_missing(conn, "history", "error_summary", "error_summary TEXT")?;
+    conn.execute(
+        "UPDATE tasks SET status = ?1 WHERE status = ?2",
+        params![
+            serialize_json(&TaskStatus::Downloading)?,
+            serialize_json(&TaskStatus::MuxQueued)?,
+        ],
+    )?;
     Ok(())
 }
 
@@ -869,6 +963,12 @@ fn save_task_row_in_tx(
         .as_ref()
         .map(serialize_json)
         .transpose()?;
+    // Waiting for an in-memory merge permit is an interrupted download on disk.
+    // Both current and older startup recovery keep its completed tracks.
+    let persisted_status = match task.status {
+        TaskStatus::MuxQueued => TaskStatus::Downloading,
+        status => status,
+    };
 
     tx.execute(
         r#"
@@ -891,7 +991,7 @@ fn save_task_row_in_tx(
             task.id,
             task.title,
             task.source_id,
-            serialize_json(&task.status)?,
+            serialize_json(&persisted_status)?,
             path_to_string(&task.output_path),
             export_target_json.as_deref(),
             refresh_intent_json.as_deref(),

@@ -6,7 +6,6 @@ import ParseSourceInput from '../../shared/features/parse/ParseSourceInput.vue';
 import ParseDownloadPlanner from '../../shared/features/parse/ParseDownloadPlanner.vue';
 import ParseBatchWorkspace from '../components/parse/ParseBatchWorkspace.vue';
 import ParseResultWorkspace from '../components/parse/ParseResultWorkspace.vue';
-import MobileDownloadScope from '../components/MobileDownloadScope.vue';
 import { sourcePartCount } from '../../shared/features/parse/parseResultTree';
 import { useParsePage } from '../../shared/features/parse/useParsePage';
 import { useMobileBack } from '../app/useMobileBack';
@@ -20,25 +19,10 @@ const {
   returnToInput,
   pasteInput,
   downloadSelected,
-  openAllDownloadSettings,
   runNoticeAction,
 } = useParsePage();
 
 const sourceDetails = computed(() => parse.activeSource?.source);
-const canDownloadAll = computed(() => {
-  const source = parse.activeSource;
-  return !parse.isBatch && !!source && (source.source.has_more || sourcePartCount(source) > 1);
-});
-const downloadAllBusy = computed(() => {
-  const id = sourceDetails.value?.id;
-  return Boolean(id && (parse.loadingBySource[id] || parse.pacedParsingBySource[id]));
-});
-const downloadAll = () => {
-  const source = sourceDetails.value;
-  if (!source || downloadAllBusy.value) return;
-  openAllDownloadSettings(source.id);
-};
-
 const parseSource = async () => {
   if (createLoading.value) return;
   const input = parse.input;
@@ -49,6 +33,7 @@ const parseSource = async () => {
     }
     submittedInput.value = input;
     activeStage.value = 'content';
+    if (!parse.pacedParsingStopRequestedBySource.__create__ && !parse.isBatch && source?.source.has_more) await parse.parseAllPages(source.source.id);
   }
 };
 const openCollection = async () => {
@@ -101,6 +86,8 @@ useMobileBack('parse', () => {
         v-model:input="parse.input"
         v-model:single-input="singleInput"
         :busy="createLoading"
+        :stopping="Boolean(parse.pacedParsingStopRequestedBySource.__create__)"
+        @stop="parse.stopPacedParsing('__create__')"
         mobile
         @submit="parseSource"
         @paste="pasteInput"
@@ -118,14 +105,7 @@ useMobileBack('parse', () => {
       <ParseBatchWorkspace v-if="parse.isBatch" embedded inline-download @download="downloadSelected" />
       <ParseResultWorkspace v-else embedded inline-download @download="downloadSelected" @open-collection="openCollection" />
     </template>
-    <ParseDownloadPlanner ref="download-planner" :inline="activeStage === 'content'">
-      <template v-if="canDownloadAll" #download-scope="{ busy }">
-        <MobileDownloadScope
-          :disabled="busy || downloadAllBusy"
-          @download="downloadAll"
-        />
-      </template>
-    </ParseDownloadPlanner>
+    <ParseDownloadPlanner ref="download-planner" :inline="activeStage === 'content'" />
   </section>
 </template>
 

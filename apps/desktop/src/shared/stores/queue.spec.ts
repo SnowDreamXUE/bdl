@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DownloadTask } from '../api/dto'
 import { useQueueStore } from './queue'
 
-const api = vi.hoisted(() => ({ queueList: vi.fn(), queueOutputSizes: vi.fn() }))
+const api = vi.hoisted(() => ({ queueList: vi.fn(), queueRevision: vi.fn(), queueOutputSizes: vi.fn() }))
 vi.mock('../api/tauri', () => api)
 
 const task = (status: DownloadTask['status']): DownloadTask => ({
@@ -24,6 +24,7 @@ describe('queue reconciliation', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     api.queueList.mockReset()
+    api.queueRevision.mockResolvedValue(1)
   })
 
   it('repairs a stale muxing view from durable completed state without manual refresh', async () => {
@@ -35,6 +36,37 @@ describe('queue reconciliation', () => {
 
     expect(queue.tasks[0]?.status).toBe('completed')
     expect(queue.reconciling).toBe(false)
+    await queue.reconcile()
+    expect(api.queueList).toHaveBeenCalledTimes(1)
+
+    const removed = { ...task('cancelled'), id: 'removed' }
+    const added = { ...task('waiting'), id: 'added' }
+    queue.tasks.push(removed)
+    api.queueRevision.mockResolvedValue(2)
+    let deliverSnapshot!: (tasks: DownloadTask[]) => void
+    api.queueList.mockReturnValueOnce(new Promise<DownloadTask[]>((resolve) => { deliverSnapshot = resolve }))
+    const reconciliation = queue.reconcile()
+    await vi.waitFor(() => expect(api.queueList).toHaveBeenCalledTimes(2))
+    queue.upsertTask(task('downloading'))
+    queue.applyBulkResult({ updated: [], removed: [removed.id], failed: [] })
+    queue.applyCreatedTasks([added])
+    deliverSnapshot([task('completed'), removed])
+    await reconciliation
+    expect(queue.tasks.map(({ id, status }) => [id, status])).toEqual([
+      [task('downloading').id, 'downloading'],
+      [added.id, 'waiting'],
+    ])
+
+    api.queueList.mockResolvedValueOnce([task('completed'), added])
+    await queue.reconcile()
+    expect(api.queueList).toHaveBeenCalledTimes(3)
+    expect(queue.tasks[0]?.status).toBe('completed')
+
+    queue.upsertTask(task('muxing'))
+    api.queueList.mockResolvedValueOnce([task('completed'), added])
+    await queue.reconcile()
+    expect(api.queueList).toHaveBeenCalledTimes(4)
+    expect(queue.tasks[0]?.status).toBe('completed')
   })
 
   it('keeps completion time through events and replaces it when a retried task completes', async () => {

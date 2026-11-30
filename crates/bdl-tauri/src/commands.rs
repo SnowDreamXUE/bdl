@@ -1,3 +1,4 @@
+use bdl_core::public_error::{ErrorCode, ErrorCondition, PublicError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -54,6 +55,8 @@ pub type CommandResult<T> = Result<T, CommandError>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandError {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Box<PublicError>>,
     pub code: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,8 +65,41 @@ pub struct CommandError {
 
 impl From<BdlError> for CommandError {
     fn from(error: BdlError) -> Self {
-        let raw = bdl_core::account::redact_diagnostic(&error.to_string());
+        let problem = Some(Box::new(error.public_problem()));
         let cause = error.root_cause();
+        if matches!(
+            cause,
+            BdlError::Classified { .. } | BdlError::DownloadHttp { .. }
+        ) {
+            let condition = error.public_condition();
+            let detail = bdl_core::account::redact_diagnostic(&error.to_string());
+            return Self {
+                problem,
+                code: condition.code.to_string(),
+                message: condition.message(true),
+                detail: Some(detail),
+            };
+        }
+        if let BdlError::ParseRestricted { source, .. } = cause {
+            let original = source.as_ref().map(ToString::to_string);
+            let rule = original.as_deref().and_then(classify_failure);
+            let code = rule.map_or("source_access_restricted", |rule| rule.code.as_str());
+            let reason = rule.map_or("B 站请求暂时受限", |rule| rule.summary.as_str());
+            let message = format!("{reason}。{cause}");
+            let detail = original.map_or_else(
+                || error.to_string(),
+                |original| format!("{error}\n原始错误：{original}"),
+            );
+            let detail = Some(bdl_core::account::redact_diagnostic(&detail));
+            tracing::warn!(code, message, detail = ?detail, "BDL operation failed");
+            return Self {
+                problem,
+                code: code.to_owned(),
+                message,
+                detail,
+            };
+        }
+        let raw = bdl_core::account::redact_diagnostic(&error.to_string());
         let explicit = bdl_core::diagnostics::explicit_failure(&raw);
         let code = explicit.map_or_else(
             || command_error_code(cause).to_owned(),
@@ -78,6 +114,7 @@ impl From<BdlError> for CommandError {
         let detail = (raw != message).then_some(raw);
         tracing::warn!(code, message, detail = ?detail, "BDL operation failed");
         Self {
+            problem,
             code,
             message,
             detail,
@@ -86,12 +123,38 @@ impl From<BdlError> for CommandError {
 }
 
 impl CommandError {
+    pub fn coded(code: ErrorCode, diagnostic: impl std::fmt::Display) -> Self {
+        let condition = ErrorCondition::new(code);
+        Self {
+            code: code.to_string(),
+            message: condition.message(true),
+            detail: Some(bdl_core::account::redact_diagnostic(
+                &diagnostic.to_string(),
+            )),
+            problem: Some(Box::new(PublicError::new(condition))),
+        }
+    }
+
     pub(crate) fn with_context(mut self, context: &str) -> Self {
         let detail = self.detail.take().unwrap_or_else(|| self.message.clone());
         self.detail = Some(bdl_core::account::redact_diagnostic(&format!(
             "{context}\n{detail}"
         )));
         self
+    }
+
+    pub(crate) fn task_log(&self, task_id: &str, stage: &str) -> QueueLogEntry {
+        QueueLogEntry {
+            task_id: task_id.to_owned(),
+            level: QueueLogLevel::Error,
+            message: bdl_core::account::redact_diagnostic(&format!(
+                "[stage={stage} code={}] {}",
+                self.code,
+                self.diagnostic_message()
+            )),
+            problem: self.problem.as_deref().cloned(),
+            created_at: Utc::now().to_rfc3339(),
+        }
     }
 
     pub(crate) fn diagnostic_message(&self) -> String {
@@ -122,7 +185,7 @@ fn command_error_code(error: &BdlError) -> &'static str {
         BdlError::Bpi(message) if message.contains("failed to decode response") => {
             "bilibili_response_decode_failed"
         }
-        BdlError::Bpi(_) => "bilibili_api_error",
+        BdlError::Bpi(_) | BdlError::BpiHttp { .. } => "bilibili_api_error",
         BdlError::BpiTransport { source, .. } => {
             if source.is_timeout() {
                 "network_timeout"
@@ -144,9 +207,9 @@ fn command_error_message(error: &BdlError) -> Option<String> {
         BdlError::DrmProtected | BdlError::CoursePreviewOnly => Some(error.to_string()),
         BdlError::InvalidInput { message } => Some(message.clone()),
         BdlError::UnsupportedSource { kind } => Some(format!("暂不支持 `{kind}` 类型的来源。")),
-        BdlError::Mux(MuxError::FfmpegNotFound { .. }) => {
-            Some("未找到 FFmpeg，请在设置中配置 FFmpeg 路径。".to_owned())
-        }
+        BdlError::Mux(MuxError::FfmpegNotFound { .. }) => Some(
+            "未找到 FFmpeg。请在设置中选择 FFmpeg 可执行文件，检查就绪并保存后重试。".to_owned(),
+        ),
         BdlError::Io(error) if error.kind() == ErrorKind::PermissionDenied => {
             Some("本地文件访问被拒绝，请检查文件或目录权限。".to_owned())
         }
@@ -158,7 +221,9 @@ fn command_error_message(error: &BdlError) -> Option<String> {
         BdlError::Bpi(message) if message.contains("failed to decode response") => Some(
             "解析失败，返回的数据暂时无法解析。请稍后重试；如果持续失败，请反馈问题。".to_owned(),
         ),
-        BdlError::Bpi(_) => Some("操作失败，暂时无法获取 Bilibili 数据，请稍后重试。".to_owned()),
+        BdlError::Bpi(_) | BdlError::BpiHttp { .. } => {
+            Some("操作失败，暂时无法获取 Bilibili 数据，请稍后重试。".to_owned())
+        }
         BdlError::Fetch { .. } => Some("下载失败，请查看错误详情。".into()),
         BdlError::Platform { message } => Some(message.clone()),
         _ => None,
@@ -224,6 +289,7 @@ pub struct SpeedLimitTaskRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BulkQueueFailure {
+    pub problem: Option<Box<PublicError>>,
     pub task_id: String,
     pub code: String,
     pub message: String,
@@ -234,6 +300,7 @@ impl BulkQueueFailure {
     fn from_error(task_id: String, error: CommandError) -> Self {
         Self {
             task_id,
+            problem: error.problem,
             code: error.code,
             message: error.message,
             detail: error.detail,
@@ -244,6 +311,7 @@ impl BulkQueueFailure {
         Self::from_error(
             task_id,
             CommandError {
+                problem: Some(Box::new(ErrorCode::QueueTaskMissing.into())),
                 code: "task_operation_failed".into(),
                 message,
                 detail: None,
@@ -261,6 +329,7 @@ async fn journal_bulk_failures(state: &AppState, command: &str, result: &mut Bul
         .and_then(|environment| serde_json::to_value(environment).map_err(Into::into));
     for failure in &mut result.failed {
         let mut error = CommandError {
+            problem: failure.problem.clone(),
             code: failure.code.clone(),
             message: failure.message.clone(),
             detail: failure.detail.clone(),
@@ -272,6 +341,7 @@ async fn journal_bulk_failures(state: &AppState, command: &str, result: &mut Bul
         let recorded = match &environment {
             Ok(environment) => state
                 .append_operation_error(
+                    error.problem.as_deref(),
                     command,
                     &error.code,
                     &error.message,
@@ -347,6 +417,7 @@ pub struct SelectionCreateTasksRequest {
     pub subtitle_format: Option<bdl_core::subtitles::SubtitleFormat>,
     pub danmaku_format: Option<bdl_core::danmaku::DanmakuFormat>,
     pub naming_template: Option<String>,
+    pub naming_template_version: Option<u8>,
     pub duplicate_naming_strategy: Option<bdl_core::naming::DuplicateNamingStrategy>,
     pub archive_assets: Option<bdl_core::planner::ArchiveAssetSelection>,
     pub retain_raw_streams: Option<bool>,
@@ -751,10 +822,9 @@ pub async fn selection_prepare(
     operation_id: String,
 ) -> CommandResult<NormalizedSourceTree> {
     if source_id != snapshot.source.id.0 {
-        return Err(BdlError::Planning {
-            message: "所选来源已变化。".into(),
-        }
-        .into());
+        return Err(
+            BdlError::classified(ErrorCode::QueueSelectionChanged, "所选来源已变化。").into(),
+        );
     }
     let ids = part_ids.into_iter().map(PartId).collect::<Vec<_>>();
     let context = state.preparation_context(operation_id)?;
@@ -774,12 +844,13 @@ pub async fn selection_prepare(
         let ready = crate::parse_session::find_part(&prepared.tree, id)
             .is_some_and(|part| part.cid.is_some() && !part.streams.is_empty());
         if !ready {
-            return Err(BdlError::Planning {
-                message: format!(
+            return Err(BdlError::classified(
+                ErrorCode::DownloadNoTracks,
+                format!(
                     "分 P `{}` 尚无可用音视频流，请检查视频是否可播放后重试。",
                     id.0
                 ),
-            }
+            )
             .into());
         }
     }
@@ -799,8 +870,11 @@ pub async fn selection_estimate_size(
             .download_presets
             .iter()
             .find(|preset| &preset.id == id)
-            .ok_or_else(|| BdlError::Planning {
-                message: "下载预设已不存在，请重新选择。".into(),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    ErrorCode::QueuePresetMissing,
+                    "下载预设已不存在，请重新选择。",
+                )
             })?
             .workflow;
         workflow
@@ -856,13 +930,24 @@ pub(crate) fn download_options_from_request(
     )?;
 
     let mut options = DownloadOptions::new(output_dir).with_archive_mode(archive_mode);
+    options.naming_template_version = if request.naming_template.is_some() {
+        request
+            .naming_template_version
+            .unwrap_or(bdl_core::naming::LEGACY_NAMING_VERSION)
+    } else {
+        settings.naming_template_version
+    };
+    bdl_core::naming::validate_naming_version(options.naming_template_version)?;
     if let Some(id) = &request.download_preset_id {
         let workflow = &settings
             .download_presets
             .iter()
             .find(|preset| &preset.id == id)
-            .ok_or_else(|| BdlError::Planning {
-                message: "下载预设已不存在，请重新选择。".into(),
+            .ok_or_else(|| {
+                BdlError::classified(
+                    ErrorCode::QueuePresetMissing,
+                    "下载预设已不存在，请重新选择。",
+                )
             })?
             .workflow;
         #[cfg(target_os = "android")]
@@ -872,9 +957,10 @@ pub(crate) fn download_options_from_request(
                 || (workflow.has_media_output() && workflow.container == "mkv")))
             || (workflow.subtitles.enabled && workflow.subtitles.embed)
         {
-            return Err(BdlError::Planning {
-                message: "Android 仅支持在 MP3 中嵌入封面，视频附件请保存独立文件。".into(),
-            }
+            return Err(BdlError::classified(
+                ErrorCode::SettingsEmbeddingContainer,
+                "Android 仅支持在 MP3 中嵌入封面，视频附件请保存独立文件。",
+            )
             .into());
         }
         workflow
@@ -911,9 +997,10 @@ pub(crate) fn download_options_from_request(
     if (audio_only && !matches!(output_extension.as_str(), "m4s" | "mp3"))
         || (!audio_only && !matches!(output_extension.as_str(), "mp4" | "mkv"))
     {
-        return Err(BdlError::Planning {
-            message: "仅音频请选择 m4s 或 MP3；包含视频请选择 MP4 或 MKV。".to_owned(),
-        }
+        return Err(BdlError::classified(
+            ErrorCode::SettingsContainer,
+            "仅音频请选择 m4s 或 MP3；包含视频请选择 MP4 或 MKV。",
+        )
         .into());
     }
     let processing = bdl_core::queue::TaskProcessingOptions {
@@ -1011,17 +1098,19 @@ pub fn queue_list(
 }
 
 #[tauri::command]
+pub fn queue_revision(state: State<'_, AppState>) -> u64 {
+    state.queue_revision()
+}
+
+#[tauri::command]
 pub async fn queue_output_sizes(
     state: State<'_, AppState>,
     task_ids: Vec<String>,
 ) -> CommandResult<std::collections::BTreeMap<String, Option<u64>>> {
     let requested: std::collections::HashSet<_> = task_ids.into_iter().take(200).collect();
-    let tasks = state.queue_snapshot()?;
+    let tasks = state.completed_task_snapshots(&requested)?;
     let mut sizes = std::collections::BTreeMap::new();
     for task in tasks {
-        if !requested.contains(&task.id) || task.status != TaskStatus::Completed {
-            continue;
-        }
         let mut size: Option<u64> = None;
         for part in task
             .file_parts()
@@ -1146,9 +1235,7 @@ pub fn queue_schedule(
 ) -> CommandResult<DownloadTask> {
     let scheduled_at =
         parse_future_schedule(Some(&request.scheduled_at), Utc::now())?.ok_or_else(|| {
-            BdlError::Planning {
-                message: "请选择任务开始时间。".to_owned(),
-            }
+            BdlError::classified(ErrorCode::QueueInvalidStartTime, "请选择任务开始时间。")
         })?;
     let task = state.set_task_schedule(&request.task_id, Some(scheduled_at))?;
     events::emit(&app, events::QUEUE_TASK_UPDATED, &task)?;
@@ -1188,7 +1275,7 @@ pub fn queue_set_speed_limit(
     state: State<'_, AppState>,
     request: SpeedLimitTaskRequest,
 ) -> CommandResult<DownloadTask> {
-    let speed_limit = parse_speed_limit(request.speed_limit_bytes_per_second, "单任务下载限速")?;
+    let speed_limit = parse_speed_limit(request.speed_limit_bytes_per_second)?;
     let task = state.set_task_speed_limit(&request.task_id, speed_limit)?;
     events::emit(&app, events::QUEUE_TASK_UPDATED, &task)?;
     let message = speed_limit.map_or_else(
@@ -1385,17 +1472,8 @@ async fn refresh_urls_and_retry(
         .await
     {
         let error = CommandError::from(error);
-        emit_queue_log(
-            &app,
-            state,
-            task_id,
-            QueueLogLevel::Error,
-            &format!(
-                "[stage=refresh_urls code={}] 刷新下载地址失败：{}",
-                error.code,
-                error.diagnostic_message()
-            ),
-        )?;
+        let entry = state.append_task_log(error.task_log(task_id, "refresh_urls"))?;
+        events::emit(&app, events::QUEUE_LOG_APPENDED, &entry)?;
         return Err(error);
     }
 
@@ -1446,7 +1524,7 @@ fn bulk_mutate_tasks(
         failed: changed
             .failed
             .into_iter()
-            .map(|(task_id, message)| BulkQueueFailure::from_message(task_id, message))
+            .map(|(task_id, error)| BulkQueueFailure::from_error(task_id, error.into()))
             .collect(),
     };
     // The invocation returns the committed tasks to the queue view in one batch.
@@ -1483,9 +1561,8 @@ pub async fn queue_delete_preview(
     })
     .await
     .map_err(|e| CommandError {
-        detail: None,
         code: "cleanup_failed".into(),
-        message: e.to_string(),
+        ..CommandError::coded(ErrorCode::FileCleanupFailed, e)
     })?
     .map_err(Into::into)
 }
@@ -1512,9 +1589,8 @@ pub async fn maintenance_temp_preview(
     tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().preview_temp_cleanup())
         .await
         .map_err(|e| CommandError {
-            detail: None,
             code: "cleanup_failed".into(),
-            message: e.to_string(),
+            ..CommandError::coded(ErrorCode::FileCleanupFailed, e)
         })?
         .map_err(Into::into)
 }
@@ -1536,8 +1612,8 @@ pub fn queue_open_file(
                     .is_some_and(|intent| intent.cid == cid)
             })
         })
-        .ok_or_else(|| BdlError::Planning {
-            message: "找不到这个分 P 的下载记录。".into(),
+        .ok_or_else(|| {
+            BdlError::classified(ErrorCode::QueueTaskMissing, "找不到这个分 P 的下载记录。")
         })?;
     if let Some(target) = task.export_target.as_ref() {
         state.mobile_storage().open_exported_file(target)?;
@@ -1554,6 +1630,7 @@ pub fn queue_open_file(
     {
         Err(CommandError {
             detail: None,
+            problem: Some(Box::new(ErrorCode::FileNotFound.into())),
             code: "output_file_missing".to_owned(),
             message: "找不到下载文件，文件可能已被移动或删除。".to_owned(),
         })
@@ -1594,6 +1671,7 @@ pub fn open_external_url(app: AppHandle, url: String) -> CommandResult<()> {
     if !is_allowed_external_url(&url) {
         return Err(CommandError {
             detail: None,
+            problem: Some(Box::new(ErrorCode::PlatformUrlBlocked.into())),
             code: "external_url_not_allowed".to_owned(),
             message: "该链接不在允许打开的列表中。".to_owned(),
         });
@@ -1602,9 +1680,8 @@ pub fn open_external_url(app: AppHandle, url: String) -> CommandResult<()> {
     app.opener()
         .open_url(url, None::<String>)
         .map_err(|error| CommandError {
-            detail: None,
             code: "open_url_failed".to_owned(),
-            message: format!("打开链接失败：{error}"),
+            ..CommandError::coded(ErrorCode::PlatformOpenUrlFailed, error)
         })
 }
 
@@ -1683,8 +1760,12 @@ pub async fn maintenance_cleanup_cache(
         crate::file_removal::clear_cache_directory(&cleanup_dir)
     })
     .await
-    .map_err(|error| BdlError::Planning {
-        message: format!("缓存清理任务失败：{error}"),
+    .map_err(|error| {
+        BdlError::caused_by(
+            ErrorCode::PlatformFailed,
+            format!("缓存清理任务失败：{error}"),
+            error,
+        )
     })??;
     Ok(MaintenanceResult {
         removed_files,
@@ -1706,9 +1787,8 @@ pub async fn maintenance_cleanup_temp(
     })
     .await
     .map_err(|e| CommandError {
-        detail: None,
         code: "cleanup_failed".into(),
-        message: e.to_string(),
+        ..CommandError::coded(ErrorCode::FileCleanupFailed, e)
     })?
 }
 
@@ -1737,6 +1817,7 @@ pub(crate) async fn record_runtime_error(
         serde_json::to_value(crate::diagnostic_export::collect_environment(state).await?)
             .map_err(BdlError::from)?;
     state.append_operation_error(
+        error.problem.as_deref(),
         command,
         &error.code,
         &error.message,
@@ -1818,9 +1899,10 @@ pub async fn diagnostic_report(
     if let Some(task_id) = task_id {
         tasks.retain(|task| task.id == task_id);
         if tasks.is_empty() {
-            return Err(BdlError::Planning {
-                message: "任务不存在，请刷新任务列表。".into(),
-            });
+            return Err(BdlError::classified(
+                ErrorCode::QueueTaskMissing,
+                "任务不存在，请刷新任务列表。",
+            ));
         }
     }
     let redacted_tasks = tasks
@@ -1884,8 +1966,12 @@ pub async fn export_diagnostics(
     let data_dir = state.data_dir();
     tauri::async_runtime::spawn_blocking(move || crate::diagnostic_files::write(&data_dir, &bytes))
         .await
-        .map_err(|error| BdlError::Planning {
-            message: format!("诊断导出任务失败：{error}"),
+        .map_err(|error| {
+            BdlError::caused_by(
+                ErrorCode::PlatformFailed,
+                format!("诊断导出任务失败：{error}"),
+                error,
+            )
         })?
 }
 
@@ -1914,8 +2000,12 @@ pub async fn maintenance_log_usage(app: AppHandle) -> CommandResult<LogMaintenan
         })
     })
     .await
-    .map_err(|error| BdlError::Planning {
-        message: format!("读取日志用量失败：{error}"),
+    .map_err(|error| {
+        BdlError::caused_by(
+            ErrorCode::PlatformFailed,
+            format!("读取日志用量失败：{error}"),
+            error,
+        )
     })?
 }
 
@@ -1929,8 +2019,12 @@ pub async fn maintenance_cleanup_logs(
             .map_err(CommandError::from)
     })
     .await
-    .map_err(|error| BdlError::Planning {
-        message: format!("清理任务日志失败：{error}"),
+    .map_err(|error| {
+        BdlError::caused_by(
+            ErrorCode::PlatformFailed,
+            format!("清理任务日志失败：{error}"),
+            error,
+        )
     })?
 }
 
@@ -1941,8 +2035,12 @@ pub async fn maintenance_cleanup_diagnostics(app: AppHandle) -> CommandResult<us
             .map_err(CommandError::from)
     })
     .await
-    .map_err(|error| BdlError::Planning {
-        message: format!("清理诊断文件失败：{error}"),
+    .map_err(|error| {
+        BdlError::caused_by(
+            ErrorCode::PlatformFailed,
+            format!("清理诊断文件失败：{error}"),
+            error,
+        )
     })?
 }
 
@@ -2083,9 +2181,10 @@ fn update_task_status(
 ) -> CommandResult<DownloadTask> {
     let task = state.update_task_status(task_id, status)?;
     if task.status != status && matches!(status, TaskStatus::Paused | TaskStatus::Cancelled) {
-        return Err(BdlError::Planning {
-            message: "任务已开始合并或已完成，无法暂停或取消。".into(),
-        }
+        return Err(BdlError::classified(
+            ErrorCode::QueueTransitionBlocked,
+            "任务已开始合并或已完成，无法暂停或取消。",
+        )
         .into());
     }
     events::emit(&app, events::QUEUE_TASK_UPDATED, &task)?;
@@ -2116,21 +2215,26 @@ pub(crate) fn parse_future_schedule(
         return Ok(None);
     };
     let scheduled_at = DateTime::parse_from_rfc3339(value)
-        .map_err(|_| BdlError::Planning {
-            message: "开始时间格式无效，请重新选择。".to_owned(),
+        .map_err(|error| {
+            BdlError::caused_by(
+                ErrorCode::QueueInvalidStartTime,
+                format!("开始时间格式无效：{error}"),
+                error,
+            )
         })?
         .with_timezone(&Utc);
     if scheduled_at <= now {
-        return Err(BdlError::Planning {
-            message: "开始时间必须晚于当前时间。".to_owned(),
-        });
+        return Err(BdlError::classified(
+            ErrorCode::QueueInvalidStartTime,
+            "开始时间必须晚于当前时间。",
+        ));
     }
     Ok(Some(scheduled_at))
 }
 
-pub(crate) fn parse_speed_limit(value: Option<u64>, label: &str) -> CommandResult<Option<u64>> {
+pub(crate) fn parse_speed_limit(value: Option<u64>) -> CommandResult<Option<u64>> {
     let value = value.filter(|limit| *limit > 0);
-    validate_speed_limit(value, label)?;
+    validate_speed_limit(value, bdl_core::settings::SpeedLimitScope::Task)?;
     Ok(value)
 }
 
@@ -2275,13 +2379,19 @@ pub(crate) async fn run_download_task(
     task: DownloadTask,
     runtime_options: DownloadRuntimeOptions,
     cancel_token: FetchCancelToken,
+    slots: &mut crate::queue_worker::TaskSlots<'_>,
 ) -> CommandResult<()> {
     if has_recoverable_completed_output(&task).await? {
+        let Some(_permit) =
+            begin_post_processing(app, state, &task.id, &cancel_token, slots).await?
+        else {
+            return Ok(());
+        };
         if task.media_selection.workflow.is_none() {
             finalize_archive_assets(app, state, &task).await?;
         } else {
             for warning in crate::workflow_execution::cleanup(&task).await {
-                emit_queue_log(app, state, &task.id, QueueLogLevel::Warning, &warning)?;
+                emit_queue_warning(app, state, &task.id, &warning)?;
             }
         }
         export_task_files(app, state, &task.id).await?;
@@ -2294,7 +2404,16 @@ pub(crate) async fn run_download_task(
         );
     }
 
-    run_download_task_inner(app, state, fetcher, task, runtime_options, cancel_token).await
+    run_download_task_inner(
+        app,
+        state,
+        fetcher,
+        task,
+        runtime_options,
+        cancel_token,
+        slots,
+    )
+    .await
 }
 
 async fn run_download_task_inner(
@@ -2304,6 +2423,7 @@ async fn run_download_task_inner(
     task: DownloadTask,
     runtime_options: DownloadRuntimeOptions,
     cancel_token: FetchCancelToken,
+    slots: &mut crate::queue_worker::TaskSlots<'_>,
 ) -> CommandResult<()> {
     let runtime_options = runtime_options.with_processing(task.media_selection.processing);
     let media_mux = state.media_mux();
@@ -2412,11 +2532,10 @@ async fn run_download_task_inner(
         return Ok(());
     }
 
-    let muxing = state.update_task_status(&task.id, TaskStatus::Muxing)?;
-    if muxing.status != TaskStatus::Muxing {
+    let Some(_permit) = begin_post_processing(app, state, &task.id, &cancel_token, slots).await?
+    else {
         return Ok(());
-    }
-    events::emit(app, events::QUEUE_TASK_UPDATED, &muxing)?;
+    };
     emit_queue_log(
         app,
         state,
@@ -2434,7 +2553,7 @@ async fn run_download_task_inner(
         )
         .await?;
         for warning in warnings {
-            emit_queue_log(app, state, &latest.id, QueueLogLevel::Warning, &warning)?;
+            emit_queue_warning(app, state, &latest.id, &warning)?;
         }
         for resource in latest
             .resources
@@ -2445,7 +2564,7 @@ async fn run_download_task_inner(
         }
         let verified = state.verify_task_outputs(&latest.id)?;
         for warning in crate::workflow_execution::cleanup(&verified).await {
-            emit_queue_log(app, state, &latest.id, QueueLogLevel::Warning, &warning)?;
+            emit_queue_warning(app, state, &latest.id, &warning)?;
         }
         export_task_files(app, state, &task.id).await?;
         return complete_download_part(app, state, &task.id, &cancel_token, "下载完成");
@@ -2458,7 +2577,7 @@ async fn run_download_task_inner(
     )
     .await;
     for warning in &attachments.warnings {
-        emit_queue_log(app, state, &latest.id, QueueLogLevel::Warning, warning)?;
+        emit_queue_warning(app, state, &latest.id, warning)?;
     }
     if attachments.cover_path.is_some() || !attachments.subtitle_paths.is_empty() {
         emit_queue_log(app, state, &latest.id, QueueLogLevel::Info, "嵌入归档素材")?;
@@ -2482,7 +2601,7 @@ async fn run_download_task_inner(
         .await?;
 
     for warning in crate::media_finalize::cleanup_embedded_sources(&latest, &attachments).await {
-        emit_queue_log(app, state, &latest.id, QueueLogLevel::Warning, &warning)?;
+        emit_queue_warning(app, state, &latest.id, &warning)?;
     }
 
     if !runtime_options.retain_raw_streams {
@@ -2494,6 +2613,40 @@ async fn run_download_task_inner(
     export_task_files(app, state, &task.id).await?;
 
     complete_download_part(app, state, &task.id, &cancel_token, "下载完成")
+}
+
+async fn begin_post_processing<'a>(
+    app: &AppHandle,
+    state: &AppState,
+    task_id: &str,
+    cancel: &FetchCancelToken,
+    slots: &mut crate::queue_worker::TaskSlots<'a>,
+) -> CommandResult<Option<tokio::sync::SemaphorePermit<'a>>> {
+    let (permit, expected) = if let Some(permit) = slots.try_post_process() {
+        (permit, TaskStatus::Downloading)
+    } else {
+        let Some(waiting) = state.transition_post_processing(
+            task_id,
+            TaskStatus::Downloading,
+            TaskStatus::MuxQueued,
+            cancel,
+        )?
+        else {
+            return Ok(None);
+        };
+        events::emit(app, events::QUEUE_TASK_UPDATED, &waiting)?;
+        let Some(permit) = slots.wait_for_post_process(cancel).await else {
+            return Ok(None);
+        };
+        (permit, TaskStatus::MuxQueued)
+    };
+    let Some(muxing) =
+        state.transition_post_processing(task_id, expected, TaskStatus::Muxing, cancel)?
+    else {
+        return Ok(None);
+    };
+    events::emit(app, events::QUEUE_TASK_UPDATED, &muxing)?;
+    Ok(Some(permit))
 }
 
 fn complete_download_part(
@@ -2520,17 +2673,6 @@ pub(crate) fn publish_download_result(
         return Ok(());
     }
     emit_queue_log(app, state, &task.id, QueueLogLevel::Info, message)?;
-    if let Err(error) = state.record_completed_task(task) {
-        tracing::warn!("failed to save completed task record: {error}");
-        let _ = emit_queue_log(
-            app,
-            state,
-            &task.id,
-            QueueLogLevel::Warning,
-            &format!("完成记录保存失败：{error}"),
-        );
-    }
-
     Ok(())
 }
 
@@ -2727,14 +2869,13 @@ async fn export_file_with_storage(
 }
 
 fn should_fetch(resource: &DownloadResource) -> bool {
-    matches!(
-        resource.intent,
-        DownloadResourceIntent::Video
-            | DownloadResourceIntent::Audio
-            | DownloadResourceIntent::Cover
-            | DownloadResourceIntent::Subtitle
-            | DownloadResourceIntent::Danmaku
-    ) && !resource.current_urls.is_empty()
+    match resource.intent {
+        DownloadResourceIntent::Video | DownloadResourceIntent::Audio => true,
+        DownloadResourceIntent::Cover
+        | DownloadResourceIntent::Subtitle
+        | DownloadResourceIntent::Danmaku => !resource.current_urls.is_empty(),
+        DownloadResourceIntent::Nfo => false,
+    }
 }
 
 fn progress_sender(app: &AppHandle, task_id: &str) -> ProgressSender {
@@ -2924,6 +3065,7 @@ fn open_task_output_dir(app: &AppHandle, task: &DownloadTask) -> CommandResult<(
         .or_else(|| task.output_path.parent())
         .ok_or_else(|| CommandError {
             detail: None,
+            problem: Some(Box::new(ErrorCode::FileInvalidPath.into())),
             code: "invalid_output_path".to_owned(),
             message: format!("任务 `{}` 没有有效输出目录。", task.title),
         })?;
@@ -2935,10 +3077,25 @@ fn open_path(app: &AppHandle, path: &Path) -> CommandResult<()> {
     app.opener()
         .open_path(path.to_string_lossy().into_owned(), None::<String>)
         .map_err(|error| CommandError {
-            detail: None,
             code: "open_path_failed".to_owned(),
-            message: format!("打开路径失败：{error}"),
+            ..CommandError::coded(ErrorCode::FileOpenFailed, error)
         })
+}
+
+fn emit_queue_warning(
+    app: &AppHandle,
+    state: &AppState,
+    task_id: &str,
+    warning: &BdlError,
+) -> CommandResult<()> {
+    persist_queue_log(
+        app,
+        state,
+        task_id,
+        QueueLogLevel::Warning,
+        &bdl_core::account::redact_diagnostic(&warning.to_string()),
+        Some(warning.public_problem()),
+    )
 }
 
 pub(crate) fn emit_queue_log(
@@ -2948,11 +3105,23 @@ pub(crate) fn emit_queue_log(
     level: QueueLogLevel,
     message: &str,
 ) -> CommandResult<()> {
+    persist_queue_log(app, state, task_id, level, message, None)
+}
+
+pub(crate) fn persist_queue_log(
+    app: &AppHandle,
+    state: &AppState,
+    task_id: &str,
+    level: QueueLogLevel,
+    message: &str,
+    problem: Option<PublicError>,
+) -> CommandResult<()> {
     if !queue_log_enabled(state, level)? {
         return Ok(());
     }
 
     let entry = state.append_task_log(QueueLogEntry {
+        problem,
         task_id: task_id.to_owned(),
         level,
         message: message.to_owned(),
@@ -2981,7 +3150,9 @@ fn queue_log_level_rank(level: QueueLogLevel) -> u8 {
 }
 
 pub(crate) fn concurrent_tasks(settings: &SettingsSnapshot) -> usize {
-    settings.concurrent_tasks.clamp(1, 5)
+    settings
+        .concurrent_tasks
+        .clamp(1, bdl_core::settings::MAX_CONCURRENT_DOWNLOADS)
 }
 
 fn retry_count(settings: &SettingsSnapshot) -> usize {
@@ -3002,6 +3173,7 @@ fn parse_archive_mode(value: &str) -> CommandResult<ArchiveMode> {
         "custom" => Ok(ArchiveMode::Custom),
         other => Err(CommandError {
             detail: None,
+            problem: Some(Box::new(ErrorCode::InputArchiveMode.into())),
             code: "invalid_archive_mode".to_owned(),
             message: format!("unknown archive mode `{other}`"),
         }),
@@ -3042,7 +3214,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "source_id": "test", "part_ids": [], "download_preset_id": "subtitles",
                 "media_mode": "audio_video", "quality": "120", "embed_cover": true,
-                "output_extension": "mkv", "naming_template": "{title}.{ext}",
+                "output_extension": "mkv", "naming_template": "{title}.{ext}", "naming_template_version": 2,
                 "duplicate_naming_strategy": "append_suffix"
             }))
             .unwrap();
@@ -3053,6 +3225,7 @@ mod tests {
         );
         assert_eq!(options.output_extension, "srt");
         assert_eq!(options.naming_template, "{title}.{ext}");
+        assert_eq!(options.naming_template_version, 2);
         assert!(!options.processing.unwrap().embed_cover);
         assert_eq!(options.workflow.as_ref().unwrap().quality, "80");
         assert_eq!(options.media_preferences, settings.media_preferences);
@@ -3156,12 +3329,17 @@ mod tests {
         );
         assert!(options.archive_assets.cover);
         assert!(!options.archive_assets.subtitles);
+        assert_eq!(options.naming_template_version, 1);
         assert_ne!(options.naming_template, settings.naming_template);
         let defaults: super::SelectionCreateTasksRequest =
             serde_json::from_value(serde_json::json!({"source_id": "test", "part_ids": []}))
                 .unwrap();
         let inherited = super::download_options_from_request(&defaults, &settings, None).unwrap();
         assert_eq!(inherited.naming_template, settings.naming_template);
+        assert_eq!(
+            inherited.naming_template_version,
+            settings.naming_template_version
+        );
         assert_eq!(
             inherited.duplicate_naming_strategy,
             settings.duplicate_naming_strategy
@@ -3221,15 +3399,14 @@ mod tests {
     #[test]
     fn zero_speed_limit_normalizes_to_unlimited() {
         assert_eq!(
-            super::parse_speed_limit(Some(0), "单任务下载限速")
-                .expect("zero should mean unlimited"),
+            super::parse_speed_limit(Some(0)).expect("zero should mean unlimited"),
             None
         );
     }
 
     #[test]
     fn excessive_task_speed_limit_is_rejected() {
-        let error = super::parse_speed_limit(Some(10 * 1024 * 1024 * 1024 + 1), "单任务下载限速")
+        let error = super::parse_speed_limit(Some(10 * 1024 * 1024 * 1024 + 1))
             .expect_err("excessive task limit should fail");
 
         assert!(error.message.contains("单任务下载限速"));
@@ -3273,10 +3450,14 @@ mod tests {
     }
 
     #[test]
-    fn should_fetch_skips_empty_cover_asset() {
-        let resource = resource(DownloadResourceIntent::Cover, Vec::new());
-
-        assert!(!should_fetch(&resource));
+    fn missing_urls_reach_the_fetcher_for_required_tracks_only() {
+        assert!(!should_fetch(&resource(
+            DownloadResourceIntent::Cover,
+            Vec::new()
+        )));
+        for intent in [DownloadResourceIntent::Video, DownloadResourceIntent::Audio] {
+            assert!(should_fetch(&resource(intent, Vec::new())));
+        }
     }
 
     #[test]
@@ -3433,6 +3614,7 @@ mod tests {
 
         task = redact_task_for_diagnostics(task);
         let log = redact_log_for_diagnostics(QueueLogEntry {
+            problem: None,
             task_id: "task:fixture".to_owned(),
             level: QueueLogLevel::Error,
             message: "Authorization: Bearer secret-token".to_owned(),

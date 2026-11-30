@@ -1,21 +1,28 @@
+use bdl_core::public_error::ErrorCode;
 use tauri::Manager;
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 #[cfg(desktop)]
 mod mcp;
 mod updates;
 
 #[tauri::command]
-fn desktop_read_clipboard_text(app: tauri::AppHandle) -> Result<String, String> {
+fn desktop_read_clipboard_text(
+    app: tauri::AppHandle,
+) -> bdl_tauri::commands::CommandResult<String> {
     #[cfg(desktop)]
     {
         use tauri_plugin_clipboard_manager::ClipboardExt;
-        app.clipboard()
-            .read_text()
-            .map_err(|error| error.to_string())
+        app.clipboard().read_text().map_err(|error| {
+            bdl_tauri::commands::CommandError::coded(ErrorCode::PlatformClipboardRead, error)
+        })
     }
     #[cfg(mobile)]
     {
         let _ = app;
-        Err("Use the mobile clipboard bridge".into())
+        Err(bdl_tauri::commands::CommandError::coded(
+            ErrorCode::PlatformUnsupported,
+            "Use the mobile clipboard bridge",
+        ))
     }
 }
 
@@ -30,6 +37,7 @@ fn desktop_write_clipboard_text(
         app.clipboard()
             .write_text(text)
             .map_err(|error| bdl_tauri::commands::CommandError {
+                problem: Some(Box::new(ErrorCode::PlatformClipboardWrite.into())),
                 code: "clipboard_write_failed".into(),
                 message: "无法写入剪贴板。".into(),
                 detail: Some(bdl_core::account::redact_diagnostic(&error.to_string())),
@@ -39,6 +47,7 @@ fn desktop_write_clipboard_text(
     {
         let _ = (app, text);
         Err(bdl_tauri::commands::CommandError {
+            problem: Some(Box::new(ErrorCode::PlatformUnsupported.into())),
             code: "unsupported_platform".into(),
             message: "当前平台使用原生移动剪贴板。".into(),
             detail: None,
@@ -89,10 +98,28 @@ pub fn run() {
                 app.state::<bdl_tauri::task_execution::TaskExecutionBackend>()
                     .inner()
                     .clone(),
-            )?;
+            );
 
             #[cfg(not(target_os = "android"))]
-            let state = bdl_tauri::state::AppState::new(data_dir, download_dir)?;
+            let state = bdl_tauri::state::AppState::new(data_dir, download_dir);
+
+            let state = match state {
+                Ok(state) => state,
+                Err(error @ bdl_core::BdlError::QueueInUse) => {
+                    #[cfg(desktop)]
+                    for window in app.webview_windows().values() {
+                        window.hide()?;
+                    }
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message(error.to_string())
+                        .title("BDL")
+                        .kind(MessageDialogKind::Warning)
+                        .show(move |_| handle.exit(0));
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
 
             app.manage(state);
             #[cfg(desktop)]
@@ -138,6 +165,7 @@ pub fn run() {
             bdl_tauri::commands::mobile_save_image_to_gallery,
             bdl_tauri::commands::mobile_prepare_notifications,
             bdl_tauri::commands::queue_list,
+            bdl_tauri::commands::queue_revision,
             bdl_tauri::commands::queue_output_sizes,
             bdl_tauri::commands::queue_startup_recovery,
             bdl_tauri::commands::queue_dismiss_startup_recovery,

@@ -1,3 +1,4 @@
+import type { PublicError } from '../utils/publicError'
 export type SourceKind =
   'video' | 'bangumi' | 'cheese' | 'favorite' | 'watch_later' | 'collection' | 'series' | 'uploader' | 'unknown';
 
@@ -34,6 +35,8 @@ export interface PageState {
 
 export interface NormalizedItem {
   id: string;
+  collection?: { season_id: number; title: string; section: string | null; index: number | null } | null;
+  episode_number?: number | null;
   nfo_metadata?: { index: number };
   title: string;
   owner_name: string | null;
@@ -90,7 +93,7 @@ export interface DerivedAsset {
 }
 
 export type TaskStatus =
-  'waiting' | 'parsing' | 'downloading' | 'muxing' | 'completed' | 'failed' | 'paused' | 'cancelled';
+  'waiting' | 'parsing' | 'downloading' | 'mux_queued' | 'muxing' | 'completed' | 'failed' | 'paused' | 'cancelled';
 
 export type ResourceStatus = 'pending' | 'downloading' | 'completed' | 'failed' | 'paused' | 'cancelled';
 
@@ -155,7 +158,7 @@ export interface PreparationJob {
   created: number;
   skipped_existing: number;
   duplicates: DuplicateTaskMatch[];
-  error: { code: string; message: string; detail?: string } | null;
+  error: { problem?: PublicError | null; code: string; message: string; detail?: string } | null;
   created_at: string;
 }
 
@@ -217,6 +220,7 @@ export interface QueueRemoveResponse {
 }
 
 export interface BulkQueueFailure {
+  problem?: PublicError | null;
   task_id: string;
   code: string;
   message: string;
@@ -230,6 +234,7 @@ export interface BulkQueueResult {
 }
 
 export interface QueueLogEntry {
+  problem?: PublicError | null;
   task_id: string;
   level: 'info' | 'warning' | 'error';
   message: string;
@@ -304,6 +309,7 @@ export interface SettingsSnapshot {
   download_dir: string | null;
   document_tree_output: DocumentTreeDirectory | null;
   naming_template: string;
+  naming_template_version?: 1 | 2;
   naming_presets: NamingPreset[];
   quality: string;
   archive_mode: ArchiveMode;
@@ -336,6 +342,7 @@ export interface SettingsSnapshot {
 }
 
 export interface NamingPreset {
+  template_version?: 1 | 2;
   id: string;
   name: string;
   template: string;
@@ -439,6 +446,7 @@ export interface TaskLogCleanup {
 }
 
 export interface OperationErrorRecord {
+  problem?: PublicError | null;
   id: number;
   command: string;
   code: string;
@@ -524,12 +532,11 @@ export interface QrLoginPollResponse {
 
 export interface ParseRules {
   interval_seconds: number;
-  rest_seconds: number;
-  pages_per_round: number;
 }
 
 export type LibraryCategory = AccountLibraryFolderKind | 'watch_later';
 export type LibraryContentSource = Pick<AccountLibraryFolder, 'title' | 'source_url' | 'owner_name' | 'media_count'> & {
+  kind?: LibraryCategory;
   parsed_source_id?: string;
   cover_url?: string | null;
 };

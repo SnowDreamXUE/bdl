@@ -1,9 +1,11 @@
+import { describeProblem } from '../utils/publicError'
 import type { DownloadResourceIntent, DownloadTask, QueueLogEntry, TaskStatus } from '../api/dto'
 import { formatSpeedLimit } from '../utils/speedLimit'
 import { bilibiliTaskUrl } from '../utils/bilibiliLinks'
-import { classifyFailure, latestFailure } from '../utils/failureDiagnostic'
+import { classifyFailure, latestFailureEntry, ruleForEntry } from '../utils/failureDiagnostic'
 import { videoQualityLevels } from '../features/settings/settingsCatalog'
 import { formatDuration } from '../utils/duration'
+import { isPausable } from '../features/transfer/transferQueries'
 
 export type QueueFilter = 'active' | 'failed' | 'completed' | 'all'
 
@@ -133,7 +135,7 @@ export const createTransferTaskView = (
     progressValue: progress,
     progressLabel: `${progress}%`,
     stageProgressLabel:
-      task.status === 'muxing' ? '' : `${stageProgress == null ? progress : stageProgress}%`,
+      task.status === 'muxing' || task.status === 'mux_queued' ? '' : `${stageProgress == null ? progress : stageProgress}%`,
     speedLabel:
       activelyTransferring && transferProgress ? formatSpeedLabel(transferProgress.speedBytesPerSecond) : '--',
     etaLabel: scheduled
@@ -314,12 +316,8 @@ export const createTaskDiagnosticView = (
     summary: statusLabel(task.status),
     detail: '任务正在按队列流程执行。速度、剩余时间和大小会在下载引擎提供数据后显示。',
     impact: trackImpact,
-    recommendedAction:
-      task.status === 'waiting' || task.status === 'parsing' || task.status === 'downloading' ? 'pause' : null,
-    recommendedActionLabel:
-      task.status === 'waiting' || task.status === 'parsing' || task.status === 'downloading'
-        ? actionLabel('pause')
-        : '',
+    recommendedAction: isPausable(task.status) ? 'pause' : null,
+    recommendedActionLabel: isPausable(task.status) ? actionLabel('pause') : '',
     tone: 'normal',
   }
 }
@@ -339,8 +337,8 @@ export const createTaskTimeline = (task: DownloadTask, logs: QueueLogEntry[] = [
 
   return logs.map((log, index) => {
     const issue = log.level === 'error' ? classifyTaskIssue(task, [log]) : null
-    const cleanup = isFileCleanupLog(log.message) ? classifyFailure(log.message) : null
-    const title = cleanup ? `文件清理失败：${cleanup.summary}` : issue ? `下载失败：${issue.label}` : humanLogTitle(log.message)
+    const cleanup = isFileCleanupLog(log.message) ? (log.problem ? describeProblem(log.problem)?.message : classifyFailure(log.message)?.summary) : null
+    const title = cleanup ? `文件清理失败：${cleanup}` : issue ? `下载失败：${issue.label}` : humanLogTitle(log.message)
 
     return {
       id: `${log.created_at}:${index}:${log.message}`,
@@ -395,6 +393,7 @@ export const statusLabel = (status: TaskStatus): string => {
     parsing: '正在获取下载地址',
     downloading: '下载中',
     muxing: '合并中',
+    mux_queued: '等待合并',
     completed: '已完成',
     failed: '失败',
     paused: '已暂停',
@@ -419,7 +418,7 @@ export const statusBadge = (
   if (status === 'waiting') {
     return 'queued'
   }
-  if (status === 'downloading' || status === 'parsing' || status === 'muxing') {
+  if (status === 'downloading' || status === 'parsing' || status === 'mux_queued' || status === 'muxing') {
     return 'downloading'
   }
 
@@ -495,16 +494,18 @@ const classifyTaskIssue = (task: DownloadTask, logs: QueueLogEntry[]): Classifie
     }
   }
 
-  const rule = classifyFailure(latestFailure(logs) ?? '')
-  if (rule) {
-    const recommendedAction = rule.recommended_action === 'retry' || rule.recommended_action === 'login_then_retry'
-      ? 'retry' : rule.recommended_action === 'refresh_urls_and_retry' ? 'refresh_retry' : null
+  const entry = latestFailureEntry(logs)
+  const diagnosis = entry?.problem && describeProblem(entry.problem)
+  const rule = ruleForEntry(entry)
+  if (rule || diagnosis) {
+    const recommendedAction = rule?.recommended_action === 'retry' || rule?.recommended_action === 'login_then_retry'
+      ? 'retry' : rule?.recommended_action === 'refresh_urls_and_retry' ? 'refresh_retry' : null
     return {
-      label: rule.summary,
-      detail: rule.detail,
+      label: diagnosis?.message ?? rule!.summary,
+      detail: diagnosis?.advice ?? rule!.detail,
       trackLabel,
       recommendedAction,
-      recommendedActionLabel: rule.recommended_action === 'login_then_retry' ? '登录后重试'
+      recommendedActionLabel: rule?.recommended_action === 'login_then_retry' ? '登录后重试'
         : recommendedAction ? actionLabel(recommendedAction) : '查看原始日志',
     }
   }
@@ -577,7 +578,7 @@ const primaryActionForTask = (
   if (task.status === 'cancelled') {
     return 'retry'
   }
-  if (task.status === 'waiting' || task.status === 'parsing' || task.status === 'downloading') {
+  if (isPausable(task.status)) {
     return 'pause'
   }
 

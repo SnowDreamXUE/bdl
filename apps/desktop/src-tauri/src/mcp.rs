@@ -1,3 +1,5 @@
+use bdl_core::public_error::ErrorCode;
+use bdl_tauri::commands::{CommandError, CommandResult};
 use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -9,7 +11,7 @@ use std::time::Duration;
 use bdl_core::account::AccountLibraryFolderKind;
 use bdl_core::model::NormalizedSourceTree;
 use bdl_core::queue::{DownloadTask, DuplicateTaskPolicy, TaskStatus};
-use bdl_core::settings::{ParseRules, validate_speed_limit};
+use bdl_core::settings::{MAX_CONCURRENT_DOWNLOADS, validate_speed_limit};
 use bdl_core::{BdlError, BdlResult};
 use bdl_tauri::commands::{
     SelectionCreateTasksRequest, queue_pause, queue_resume, queue_retry, selection_create_tasks,
@@ -40,7 +42,7 @@ const SUPPORTED_VERSIONS: &[&str] = &[VERSION, "2025-06-18", "2025-03-26"];
 #[derive(Default)]
 struct ServiceState {
     running: Option<Running>,
-    startup_error: Option<String>,
+    startup_error: Option<CommandError>,
 }
 
 pub(crate) struct McpService {
@@ -63,7 +65,7 @@ impl Drop for Running {
 pub(crate) struct McpStatus {
     enabled: bool,
     url: &'static str,
-    error: Option<String>,
+    error: Option<CommandError>,
 }
 
 impl McpService {
@@ -87,35 +89,38 @@ impl McpService {
         service
     }
 
-    fn read_token(&self) -> Result<Option<String>, String> {
+    fn read_token(&self) -> CommandResult<Option<String>> {
         match fs::read_to_string(&self.token_path) {
             Ok(token) if Uuid::try_parse(&token).is_ok() => Ok(Some(token)),
-            Ok(_) => Err("接入令牌已损坏，请重置接入。".into()),
+            Ok(_) => Err(CommandError::coded(
+                ErrorCode::IntegrationTokenInvalid,
+                "invalid token file",
+            )),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err("无法读取 AI 接入设置。".into()),
+            Err(e) => Err(CommandError::from(bdl_core::BdlError::Io(e))),
         }
     }
 
-    fn start(&self, app: &AppHandle, token: String, save: bool) -> Result<Running, String> {
+    fn start(&self, app: &AppHandle, token: String, save: bool) -> CommandResult<Running> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AddrInUse {
-                format!("本机端口 {PORT} 已被占用。释放端口后重试。")
+                CommandError::coded(ErrorCode::IntegrationPortBusy, error)
             } else {
-                "无法启动本机 AI 接口。".into()
+                CommandError::coded(ErrorCode::IntegrationFailed, error)
             }
         })?;
         listener
             .set_nonblocking(true)
-            .map_err(|_| "无法启动本机 AI 接口。".to_string())?;
+            .map_err(|e| CommandError::from(bdl_core::BdlError::Io(e)))?;
         let runtime = tauri::async_runtime::handle();
         let listener = {
             let _runtime = runtime.inner().enter();
             tokio::net::TcpListener::from_std(listener)
-                .map_err(|_| "无法启动本机 AI 接口。".to_string())?
+                .map_err(|e| CommandError::from(bdl_core::BdlError::Io(e)))?
         };
         if save {
             self.save_token(&token)
-                .map_err(|_| "无法保存 AI 接入设置。".to_string())?;
+                .map_err(|e| CommandError::from(bdl_core::BdlError::Io(e)))?;
         }
         let app = app.clone();
         let authorization = Arc::<[u8]>::from(format!("Bearer {token}").into_bytes());
@@ -153,11 +158,11 @@ impl ServiceState {
 }
 
 #[tauri::command]
-pub(crate) fn desktop_mcp_status(service: State<'_, McpService>) -> Result<McpStatus, String> {
+pub(crate) fn desktop_mcp_status(service: State<'_, McpService>) -> CommandResult<McpStatus> {
     Ok(service
         .state
         .lock()
-        .map_err(|_| "无法读取 AI 接入状态。")?
+        .map_err(|_| CommandError::coded(ErrorCode::IntegrationFailed, "无法读取 AI 接入状态。"))?
         .status())
 }
 
@@ -166,9 +171,11 @@ pub(crate) async fn desktop_mcp_set_enabled(
     app: AppHandle,
     service: State<'_, McpService>,
     enabled: bool,
-) -> Result<McpStatus, String> {
+) -> CommandResult<McpStatus> {
     let (status, stopped) = {
-        let mut state = service.state.lock().map_err(|_| "无法更改 AI 接入状态。")?;
+        let mut state = service.state.lock().map_err(|_| {
+            CommandError::coded(ErrorCode::IntegrationFailed, "无法更改 AI 接入状态。")
+        })?;
         let stopped = if enabled {
             if state.running.is_none() {
                 let (token, save) = match service.read_token()? {
@@ -182,7 +189,7 @@ pub(crate) async fn desktop_mcp_set_enabled(
             match fs::remove_file(&service.token_path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err("无法删除 AI 接入设置。".into()),
+                Err(e) => return Err(CommandError::from(bdl_core::BdlError::Io(e))),
             }
             state.running.take()
         };
@@ -197,15 +204,15 @@ pub(crate) async fn desktop_mcp_set_enabled(
 }
 
 #[tauri::command]
-pub(crate) fn desktop_mcp_token(service: State<'_, McpService>) -> Result<String, String> {
+pub(crate) fn desktop_mcp_token(service: State<'_, McpService>) -> CommandResult<String> {
     service
         .state
         .lock()
-        .map_err(|_| "无法读取接入令牌。")?
+        .map_err(|_| CommandError::coded(ErrorCode::IntegrationFailed, "无法读取接入令牌。"))?
         .running
         .as_ref()
         .map(|running| running.token.clone())
-        .ok_or_else(|| "AI 接入尚未启用。".into())
+        .ok_or_else(|| CommandError::coded(ErrorCode::IntegrationDisabled, "service disabled"))
 }
 
 async fn serve(listener: tokio::net::TcpListener, app: AppHandle, authorization: Arc<[u8]>) {
@@ -407,7 +414,7 @@ fn tools() -> Value {
         },
         {
             "name": "bdl_settings_get",
-            "description": "Read BDL's total download limit in decimal MB/s, concurrent tasks, parse speed and default download preset ID.",
+            "description": "Read BDL's total download limit in decimal MB/s, concurrent tasks, page interval in seconds and default download preset ID.",
             "inputSchema": { "type": "object", "additionalProperties": false },
             "annotations": { "readOnlyHint": true }
         },
@@ -418,8 +425,8 @@ fn tools() -> Value {
                 "type": "object", "additionalProperties": false, "minProperties": 1,
                 "properties": {
                     "download_limit_mb_s": { "type": "number", "minimum": 0, "description": "Total download bandwidth in decimal MB/s. Set zero for unlimited." },
-                    "concurrent_tasks": { "type": "integer", "minimum": 1, "maximum": 5 },
-                    "parse_speed": { "type": "string", "enum": ["slow", "standard", "fast"] },
+                    "concurrent_tasks": { "type": "integer", "minimum": 1, "maximum": MAX_CONCURRENT_DOWNLOADS },
+                    "parse_interval_seconds": { "type": "integer", "minimum": 1, "maximum": 120 },
                     "default_preset_id": { "type": "string", "minLength": 1, "description": "Use an existing ID from bdl_presets." }
                 }
             },
@@ -641,51 +648,22 @@ fn presets(app: &AppHandle) -> Result<Value, String> {
     Ok(json!({ "default_preset_id": settings.selected_download_preset, "presets": presets }))
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ParseSpeed {
-    Slow,
-    Standard,
-    Fast,
-}
-
-impl ParseSpeed {
-    fn rules(self) -> ParseRules {
-        match self {
-            Self::Slow => ParseRules {
-                pages_per_round: 1,
-                interval_seconds: 3,
-                rest_seconds: 8,
-            },
-            Self::Standard => ParseRules::default(),
-            Self::Fast => ParseRules {
-                pages_per_round: 4,
-                ..ParseRules::default()
-            },
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsPatch {
     download_limit_mb_s: Option<f64>,
     concurrent_tasks: Option<usize>,
-    parse_speed: Option<ParseSpeed>,
+    parse_interval_seconds: Option<u64>,
     default_preset_id: Option<String>,
 }
 
 const BYTES_PER_MB: f64 = 1_000_000.0;
 
 fn settings_summary(settings: &SettingsSnapshot) -> Value {
-    let speed = [ParseSpeed::Slow, ParseSpeed::Standard, ParseSpeed::Fast]
-        .into_iter()
-        .find(|speed| speed.rules() == settings.parse_rules);
     json!({
         "download_limit_mb_s": settings.global_speed_limit_bytes_per_second.unwrap_or_default() as f64 / BYTES_PER_MB,
         "concurrent_tasks": settings.concurrent_tasks,
-        "parse_speed": speed.map_or(json!("custom"), |speed| json!(speed)),
-        "parse_rules": settings.parse_rules,
+        "parse_interval_seconds": settings.parse_rules.interval_seconds,
         "default_preset_id": settings.selected_download_preset
     })
 }
@@ -704,17 +682,18 @@ impl SettingsPatch {
                 return Err(invalid_setting("下载总限速必须为 0 或正数。"));
             }
             let limit = (mb_s != 0.0).then_some((mb_s * BYTES_PER_MB).round() as u64);
-            validate_speed_limit(limit, "全局下载限速")?;
+            validate_speed_limit(limit, bdl_core::settings::SpeedLimitScope::Global)?;
             settings.global_speed_limit_bytes_per_second = limit;
         }
         if let Some(count) = self.concurrent_tasks {
-            if !(1..=5).contains(&count) {
-                return Err(invalid_setting("并发任务数需为 1～5。"));
+            if !(1..=MAX_CONCURRENT_DOWNLOADS).contains(&count) {
+                return Err(invalid_setting("并发任务数需为 1～16。"));
             }
             settings.concurrent_tasks = count;
         }
-        if let Some(speed) = self.parse_speed {
-            settings.parse_rules = speed.rules();
+        if let Some(interval) = self.parse_interval_seconds {
+            settings.parse_rules.interval_seconds = interval;
+            settings.parse_rules.validate()?;
         }
         if let Some(id) = self.default_preset_id {
             if !settings
@@ -746,7 +725,7 @@ fn update_settings(app: &AppHandle, args: &Value) -> Result<Value, String> {
     let patch = SettingsPatch::deserialize(args).map_err(|error| error.to_string())?;
     if patch.download_limit_mb_s.is_none()
         && patch.concurrent_tasks.is_none()
-        && patch.parse_speed.is_none()
+        && patch.parse_interval_seconds.is_none()
         && patch.default_preset_id.is_none()
     {
         return Err("请指定至少一项要修改的设置。".into());
@@ -840,7 +819,10 @@ fn task_action(app: &AppHandle, args: &Value) -> Result<Value, String> {
     let result = match (args.action, status) {
         (
             TaskAction::Pause,
-            TaskStatus::Waiting | TaskStatus::Parsing | TaskStatus::Downloading,
+            TaskStatus::Waiting
+            | TaskStatus::Parsing
+            | TaskStatus::Downloading
+            | TaskStatus::MuxQueued,
         ) => queue_pause(app.clone(), state, args.task_id),
         (TaskAction::Resume, TaskStatus::Paused) => queue_resume(app.clone(), state, args.task_id),
         (TaskAction::Retry, TaskStatus::Failed) => queue_retry(app.clone(), state, args.task_id),

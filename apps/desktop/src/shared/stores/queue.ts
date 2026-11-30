@@ -1,3 +1,4 @@
+import { problemMessage } from '../utils/publicError'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { defineStore } from 'pinia'
 import { recordCommandFailure } from '../utils/recentFailures'
@@ -21,6 +22,7 @@ import {
   queueClearCompleted,
   queueDismissStartupRecovery,
   queueList,
+  queueRevision,
   queueLogs,
   queueOpenDir,
   queueOpenFile,
@@ -65,6 +67,8 @@ interface QueueState {
   startupRecoveryDismissed: boolean
   loading: boolean
   reconciling: boolean
+  reconciledRevision: number | null
+  snapshotRequest: number
   bulkBusy: boolean
   notice: InlineNotice | null
   noticeTimer: number | null
@@ -108,6 +112,8 @@ export const useQueueStore = defineStore('queue', {
     startupRecoveryDismissed: false,
     loading: false,
     reconciling: false,
+    reconciledRevision: null,
+    snapshotRequest: 0,
     bulkBusy: false,
     notice: null,
     noticeTimer: null,
@@ -115,28 +121,30 @@ export const useQueueStore = defineStore('queue', {
     unlisten: [],
   }),
   getters: {
+    tasksById(state): ReadonlyMap<string, DownloadTask> {
+      return new Map(state.tasks.map((task) => [task.id, task]))
+    },
     filteredTasks(state): DownloadTask[] {
       return state.tasks.filter((task) => filterTaskByWorkflow(task.status, state.activeFilter))
     },
-    selectedTask(state): DownloadTask | null {
-      return state.selectedTaskId ? (state.tasks.find((task) => task.id === state.selectedTaskId) ?? null) : null
-    },
-    hasInFlightTasks(state): boolean {
-      return state.tasks.some((task) => task.status === 'downloading' || task.status === 'muxing')
+    selectedTask(): DownloadTask | null {
+      return this.selectedTaskId ? (this.tasksById.get(this.selectedTaskId) ?? null) : null
     },
   },
   actions: {
     async loadOutputSizes(taskIds: string[]) {
-      const requested = new Set(taskIds)
-      const tasks = this.tasks.filter((task) => requested.has(task.id) && task.status === 'completed'
-        && this.outputSizesByTask[task.id]?.path !== task.output_path && !this.outputSizesLoading.includes(task.id))
+      const tasks = [...new Set(taskIds)].map((id) => this.tasksById.get(id)).filter((task): task is DownloadTask =>
+        Boolean(task && task.status === 'completed'
+        && this.outputSizesByTask[task.id]?.path !== task.output_path && !this.outputSizesLoading.includes(task.id)))
+      if (!tasks.length) return
       this.outputSizesLoading.push(...tasks.map((task) => task.id))
       try {
         for (let offset = 0; offset < tasks.length; offset += 50) {
           const batch = tasks.slice(offset, offset + 50)
           const sizes = await queueOutputSizes(batch.map((task) => task.id))
           for (const task of batch) {
-            if (this.tasks.some((current) => current.id === task.id && current.status === 'completed' && current.output_path === task.output_path)) {
+            const current = this.tasksById.get(task.id)
+            if (current?.status === 'completed' && current.output_path === task.output_path) {
               this.outputSizesByTask[task.id] = { path: task.output_path, bytes: sizes?.[task.id] ?? null }
             }
           }
@@ -150,19 +158,16 @@ export const useQueueStore = defineStore('queue', {
     },
     async list() {
       const ui = useUiStore()
+      const request = ++this.snapshotRequest
       this.loading = true
       try {
-        this.tasks = this.mergeTaskSnapshots(await queueList())
-        this.applyDefaultFilter()
-        this.selectedTaskIds = this.selectedTaskIds.filter((taskId) => this.tasks.some((task) => task.id === taskId))
-        this.ensureSelectedTask(true)
-        if (this.selectedTaskId) {
+        if (await this.refreshTaskSnapshot(request, null) && this.selectedTaskId) {
           await this.loadLogs(this.selectedTaskId)
         }
       } catch (error) {
-        ui.pushToast(errorMessage(error), 'danger')
+        if (request === this.snapshotRequest) ui.pushToast(errorMessage(error), 'danger')
       } finally {
-        this.loading = false
+        if (request === this.snapshotRequest) this.loading = false
       }
     },
     async startEventListeners() {
@@ -174,7 +179,7 @@ export const useQueueStore = defineStore('queue', {
       this.unlisten.push(
         await listen<{ command: string; error: CommandErrorShape }>('diagnostic://operation-error', (event) => {
           recordCommandFailure(event.payload.command, event.payload.error)
-          this.setNotice(event.payload.error.message, event.payload.command === 'queue_worker' ? 'danger' : 'warning')
+          this.setNotice(problemMessage(event.payload.error), event.payload.command === 'queue_worker' ? 'danger' : 'warning')
         }),
       )
       this.unlisten.push(
@@ -222,15 +227,42 @@ export const useQueueStore = defineStore('queue', {
       if (this.loading || this.reconciling) return
       this.reconciling = true
       try {
-        this.tasks = this.mergeTaskSnapshots(await queueList())
-        this.selectedTaskIds = this.selectedTaskIds.filter((taskId) => this.tasks.some((task) => task.id === taskId))
-        this.applyDefaultFilter()
-        this.ensureSelectedTask(true)
+        const revision = await queueRevision()
+        if (this.loading || revision === this.reconciledRevision) return
+        await this.refreshTaskSnapshot(++this.snapshotRequest, revision)
       } catch {
         // Events are primary; a later interval retries this silent consistency check.
       } finally {
         this.reconciling = false
       }
+    },
+    async refreshTaskSnapshot(request: number, revision: number | null): Promise<boolean> {
+      const before = this.tasksById
+      const incoming = await queueList()
+      if (request !== this.snapshotRequest) return false
+
+      const current = this.tasksById
+      if (before === current) {
+        this.tasks = this.mergeTaskSnapshots(incoming)
+        this.reconciledRevision = revision
+      } else {
+        // Preserve updates, additions and removals observed during the IPC read.
+        const incomingIds = new Set(incoming.map(task => task.id))
+        const merged = incoming.flatMap(task => {
+          const latest = current.get(task.id)
+          if (latest === before.get(task.id)) return [task]
+          return latest ? [latest] : []
+        })
+        for (const task of current.values()) {
+          if (!incomingIds.has(task.id) && before.get(task.id) !== task) merged.push(task)
+        }
+        this.tasks = this.mergeTaskSnapshots(merged)
+        this.reconciledRevision = null
+      }
+      this.selectedTaskIds = this.selectedTaskIds.filter((taskId) => this.tasksById.has(taskId))
+      this.applyDefaultFilter()
+      this.ensureSelectedTask(true)
+      return true
     },
     clearNotice() {
       this.notice = null
@@ -244,11 +276,14 @@ export const useQueueStore = defineStore('queue', {
       void this.loadLogs(taskId)
     },
     mergeTaskSnapshots(incoming: DownloadTask[]): DownloadTask[] {
-      const previous = new Map(this.tasks.map(task => [task.id, task]))
-      return incoming.map(task => {
+      const previous = this.tasksById
+      const merged = incoming.map(task => {
         const existing = previous.get(task.id)
         return existing && JSON.stringify(existing) === JSON.stringify(task) ? existing : task
       })
+      return merged.length === this.tasks.length && merged.every((task, index) => task === this.tasks[index])
+        ? this.tasks
+        : merged
     },
     normalizeTaskUpdate(task: DownloadTask, previous?: DownloadTask): DownloadTask {
       if (task.status !== 'completed' || this.outputSizesByTask[task.id]?.path !== task.output_path) {
@@ -266,6 +301,7 @@ export const useQueueStore = defineStore('queue', {
       }
     },
     upsertTask(task: DownloadTask) {
+      this.reconciledRevision = null
       const index = this.tasks.findIndex((candidate) => candidate.id === task.id)
       const updated = this.normalizeTaskUpdate(task, this.tasks[index])
       if (index === -1) {
@@ -287,6 +323,7 @@ export const useQueueStore = defineStore('queue', {
         added.push(task)
       }
       if (!added.length) return
+      this.reconciledRevision = null
       this.tasks.push(...added)
       this.applyDefaultFilter()
       this.selectedTaskId ??= added[0].id
@@ -374,7 +411,7 @@ export const useQueueStore = defineStore('queue', {
       }, 0)
     },
     applyProgress(entry: QueueProgressEntry) {
-      const task = this.tasks.find(task => task.id === entry.task_id)
+      const task = this.tasksById.get(entry.task_id)
       if (task?.media_selection?.post && !task.resources.some(resource => resource.id === entry.resource_id)) return
       const existing = this.progressByTask[entry.task_id]
       const resources = {
@@ -490,6 +527,7 @@ export const useQueueStore = defineStore('queue', {
       try {
         const result = await queueRemove(taskId)
         if (!result.removed) throw new Error('任务不存在，请刷新列表')
+        this.reconciledRevision = null
         this.tasks = this.tasks.filter((task) => task.id !== taskId)
         this.selectedTaskIds = this.selectedTaskIds.filter((selectedTaskId) => selectedTaskId !== taskId)
         delete this.logsByTask[taskId]
@@ -600,7 +638,7 @@ export const useQueueStore = defineStore('queue', {
           const note = successNote ? `，${successNote}` : ''
           this.setNotice(`${actionLabel} ${succeeded} 个任务${suffix}${note}`, result.failed.length ? 'warning' : 'success')
         } else if (result.failed.length > 0) {
-          this.setNotice(`${result.failed.length} 个任务处理失败`, 'warning')
+          this.setNotice(result.failed.length === 1 ? problemMessage(result.failed[0]) : `${result.failed.length} 个任务处理失败`, 'warning')
         } else {
           this.setNotice('没有可处理的任务', 'info')
         }
@@ -612,6 +650,7 @@ export const useQueueStore = defineStore('queue', {
       }
     },
     applyBulkResult(result: BulkQueueResult, before?: ReadonlyMap<string, DownloadTask>) {
+      if (result.updated.length || result.removed.length) this.reconciledRevision = null
       if (result.updated.length) {
         const updates = new Map(result.updated.map(task => [task.id, task]))
         const next = this.tasks.map(previous => {
@@ -620,7 +659,7 @@ export const useQueueStore = defineStore('queue', {
           updates.delete(previous.id)
           // A resumed task can publish a newer state while the command returns.
           if (before && before.get(task.id) !== previous && task.status === 'waiting'
-            && ['parsing', 'downloading', 'muxing', 'completed', 'failed'].includes(previous.status)) return previous
+            && ['parsing', 'downloading', 'mux_queued', 'muxing', 'completed', 'failed'].includes(previous.status)) return previous
           return this.normalizeTaskUpdate(task, previous)
         })
         for (const task of updates.values()) next.push(this.normalizeTaskUpdate(task))

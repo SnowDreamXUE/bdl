@@ -1,12 +1,16 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::BdlResult;
-use crate::naming::{DEFAULT_NAMING_TEMPLATE, DuplicateNamingStrategy, validate_template};
+use crate::naming::{
+    DEFAULT_NAMING_TEMPLATE, DuplicateNamingStrategy, FLAT_NAMING_TEMPLATE, LEGACY_NAMING_VERSION,
+    NAMING_VERSION, validate_template,
+};
 use crate::planner::{
     ArchiveAssetSelection, MissingQualityPolicy, StreamPreference, parse_stream_codec,
 };
 
 const MAX_SPEED_LIMIT_BYTES_PER_SECOND: u64 = 10 * 1024 * 1024 * 1024;
+pub const MAX_CONCURRENT_DOWNLOADS: usize = 16;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,10 +41,12 @@ impl ProxyMode {
             Self::Custom => {
                 let address = required_proxy_url(proxy_url)?;
                 validate_proxy_url(Some(address))?;
-                let proxy =
-                    reqwest::Proxy::all(address).map_err(|_| crate::error::BdlError::Planning {
-                        message: "代理地址无效。".into(),
-                    })?;
+                let proxy = reqwest::Proxy::all(address).map_err(|_| {
+                    crate::error::BdlError::classified(
+                        crate::public_error::ErrorCode::SettingsProxyInvalid,
+                        "代理地址无效。",
+                    )
+                })?;
                 Ok(builder.proxy(proxy))
             }
         }
@@ -56,31 +62,23 @@ fn legacy_settings_schema_version() -> u16 {
 pub struct ParseRules {
     #[serde(alias = "cooldown_min_seconds")]
     pub interval_seconds: u64,
-    #[serde(alias = "cooldown_max_seconds")]
-    pub rest_seconds: u64,
-    pub pages_per_round: usize,
 }
 
 impl Default for ParseRules {
     fn default() -> Self {
         Self {
             interval_seconds: 1,
-            rest_seconds: 3,
-            pages_per_round: 3,
         }
     }
 }
 
 impl ParseRules {
     pub fn validate(&self) -> BdlResult<()> {
-        if !(1..=120).contains(&self.interval_seconds)
-            || !(self.interval_seconds..=120).contains(&self.rest_seconds)
-            || !(1..=10).contains(&self.pages_per_round)
-        {
-            return Err(crate::error::BdlError::Planning {
-                message: "每批解析需为20～200条，等待时间需为1～120秒，长休息不能短于批间等待。"
-                    .into(),
-            });
+        if !(1..=120).contains(&self.interval_seconds) {
+            return Err(crate::error::BdlError::classified(
+                crate::public_error::ErrorCode::SettingsParsePacing,
+                "翻页间隔需为 1～120 秒。",
+            ));
         }
         Ok(())
     }
@@ -91,6 +89,12 @@ pub struct NamingPreset {
     pub id: String,
     pub name: String,
     pub template: String,
+    #[serde(default = "current_naming_version")]
+    pub template_version: u8,
+}
+
+fn current_naming_version() -> u8 {
+    NAMING_VERSION
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +117,7 @@ pub struct AppSettings {
     pub document_tree_output: Option<DocumentTreeDirectory>,
     pub parse_rules: ParseRules,
     pub naming_template: String,
+    pub naming_template_version: u8,
     pub naming_presets: Vec<NamingPreset>,
     pub download_presets: Vec<crate::workflow::DownloadPreset>,
     pub selected_download_preset: String,
@@ -149,7 +154,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_schema_version: 2,
+            settings_schema_version: 4,
             clipboard_monitor_enabled: false,
             usage_notice_acknowledged: false,
             auto_check_updates: false,
@@ -158,6 +163,7 @@ impl Default for AppSettings {
             document_tree_output: None,
             parse_rules: ParseRules::default(),
             naming_template: DEFAULT_NAMING_TEMPLATE.to_owned(),
+            naming_template_version: NAMING_VERSION,
             naming_presets: Vec::new(),
             download_presets: Vec::new(),
             selected_download_preset: String::new(),
@@ -233,7 +239,52 @@ impl AppSettings {
             } else {
                 ProxyMode::System
             };
-            self.settings_schema_version = 2;
+        }
+        if self.settings_schema_version < 4 {
+            fn without_extension(template: &str) -> &str {
+                template.strip_suffix(".{ext}").unwrap_or(template)
+            }
+            let active = without_extension(&self.naming_template);
+            self.naming_template_version = LEGACY_NAMING_VERSION;
+            if !self
+                .naming_presets
+                .iter()
+                .any(|preset| without_extension(&preset.template) == active)
+            {
+                let replacement = match active {
+                    "{parent_title}/{entry_name}" if self.settings_schema_version == 3 => {
+                        Some(DEFAULT_NAMING_TEMPLATE)
+                    }
+                    "{flat_name}" if self.settings_schema_version == 3 => {
+                        Some(FLAT_NAMING_TEMPLATE)
+                    }
+                    "{title}/P{part_index} - {part_title}"
+                    | "{title}/{title} - P{part_index} - {part_title}"
+                    | "{collection_title}/{index} - {title}"
+                    | "{series_title}/{episode_index} - {episode_title}"
+                        if self.settings_schema_version < 3 =>
+                    {
+                        Some(DEFAULT_NAMING_TEMPLATE)
+                    }
+                    "{title}" | "{title} - P{part_index} - {part_title}"
+                        if self.settings_schema_version < 3 =>
+                    {
+                        Some(FLAT_NAMING_TEMPLATE)
+                    }
+                    _ => None,
+                };
+                if let Some(template) = replacement {
+                    self.naming_template = template.to_owned();
+                    self.naming_template_version = NAMING_VERSION;
+                }
+            }
+            for preset in &mut self.naming_presets {
+                preset.template_version = LEGACY_NAMING_VERSION;
+            }
+            self.settings_schema_version = 4;
+        }
+        if self.naming_template == DEFAULT_NAMING_TEMPLATE {
+            self.naming_template_version = NAMING_VERSION;
         }
         self.data_dir = self
             .data_dir
@@ -279,6 +330,7 @@ impl AppSettings {
     pub fn validate(&self) -> BdlResult<()> {
         self.parse_rules.validate()?;
         validate_template(&self.naming_template)?;
+        crate::naming::validate_naming_version(self.naming_template_version)?;
         validate_naming_presets(&self.naming_presets)?;
         if !self.download_presets.is_empty() {
             crate::workflow::validate_presets(
@@ -289,9 +341,10 @@ impl AppSettings {
         validate_archive_mode(&self.archive_mode)?;
         validate_output_extension(&self.output_extension)?;
         if !matches!(self.audio_output_format.as_str(), "m4s" | "mp3") {
-            return Err(crate::error::BdlError::Planning {
-                message: "音频输出格式仅支持 m4s 或 MP3。".to_owned(),
-            });
+            return Err(crate::error::BdlError::classified(
+                crate::public_error::ErrorCode::SettingsAudioFormat,
+                "音频输出格式仅支持 m4s 或 MP3。",
+            ));
         }
         validate_embedding_container(
             &self.output_extension,
@@ -309,17 +362,22 @@ impl AppSettings {
         }
         validate_segment_count(self.segment_count)?;
         if self.task_start_interval_seconds == 0 {
-            return Err(crate::error::BdlError::Planning {
-                message: "任务间隔至少为 1 秒。".into(),
-            });
+            return Err(crate::error::BdlError::classified(
+                crate::public_error::ErrorCode::SettingsTaskInterval,
+                "任务间隔至少为 1 秒。",
+            ));
         }
-        validate_speed_limit(self.global_speed_limit_bytes_per_second, "全局下载限速")?;
+        validate_speed_limit(
+            self.global_speed_limit_bytes_per_second,
+            SpeedLimitScope::Global,
+        )?;
         if let Some(directory) = &self.document_tree_output
             && !directory.tree_uri.starts_with("content://")
         {
-            return Err(crate::error::BdlError::Planning {
-                message: "Android 导出目录无效，请重新选择保存位置。".to_owned(),
-            });
+            return Err(crate::error::BdlError::classified(
+                crate::public_error::ErrorCode::SettingsExportDirectory,
+                "Android 导出目录无效，请重新选择保存位置。",
+            ));
         }
         Ok(())
     }
@@ -329,9 +387,10 @@ fn validate_naming_presets(presets: &[NamingPreset]) -> BdlResult<()> {
     let mut ids = std::collections::HashSet::new();
     let mut names = std::collections::HashSet::new();
     if presets.len() > 32 {
-        return Err(crate::error::BdlError::Planning {
-            message: "命名预设最多保存 32 个。".into(),
-        });
+        return Err(crate::error::BdlError::classified(
+            crate::public_error::ErrorCode::SettingsNamingLimit,
+            "命名预设最多保存 32 个。",
+        ));
     }
     for preset in presets {
         if preset.id.is_empty()
@@ -340,11 +399,13 @@ fn validate_naming_presets(presets: &[NamingPreset]) -> BdlResult<()> {
             || !ids.insert(&preset.id)
             || !names.insert(preset.name.trim())
         {
-            return Err(crate::error::BdlError::Planning {
-                message: "命名预设需要唯一标识和不重复的名称，名称最多 40 个字符。".into(),
-            });
+            return Err(crate::error::BdlError::classified(
+                crate::public_error::ErrorCode::SettingsNamingPreset,
+                "命名预设需要唯一标识和不重复的名称，名称最多 40 个字符。",
+            ));
         }
         validate_template(&preset.template)?;
+        crate::naming::validate_naming_version(preset.template_version)?;
     }
     Ok(())
 }
@@ -355,9 +416,10 @@ pub fn validate_embedding_container(
     embed_subtitles: bool,
 ) -> BdlResult<()> {
     if output_extension != "mkv" && (embed_cover || embed_subtitles) {
-        return Err(crate::error::BdlError::Planning {
-            message: "嵌入封面和字幕仅支持 MKV 封装，请改用 MKV 或关闭嵌入选项。".to_owned(),
-        });
+        return Err(crate::error::BdlError::classified(
+            crate::public_error::ErrorCode::SettingsEmbeddingContainer,
+            "嵌入封面和字幕仅支持 MKV 封装，请改用 MKV 或关闭嵌入选项。",
+        ));
     }
 
     Ok(())
@@ -366,27 +428,30 @@ pub fn validate_embedding_container(
 fn validate_archive_mode(value: &str) -> BdlResult<()> {
     match value {
         "fast" | "complete_archive" | "custom" => Ok(()),
-        other => Err(crate::error::BdlError::Planning {
-            message: format!("下载内容模式设置无效：`{other}`。"),
-        }),
+        other => Err(crate::error::BdlError::classified(
+            crate::public_error::ErrorCode::SettingsArchiveMode,
+            format!("下载内容模式设置无效：`{other}`。"),
+        )),
     }
 }
 
 fn validate_output_extension(value: &str) -> BdlResult<()> {
     match value {
         "mp4" | "mkv" => Ok(()),
-        other => Err(crate::error::BdlError::Planning {
-            message: format!("封装格式设置无效：`{other}`。"),
-        }),
+        other => Err(crate::error::BdlError::classified(
+            crate::public_error::ErrorCode::SettingsContainer,
+            format!("封装格式设置无效：`{other}`。"),
+        )),
     }
 }
 
 fn validate_log_level(value: &str) -> BdlResult<()> {
     match value {
         "debug" | "info" | "warning" | "error" => Ok(()),
-        other => Err(crate::error::BdlError::Planning {
-            message: format!("日志级别设置无效：`{other}`。"),
-        }),
+        other => Err(crate::error::BdlError::classified(
+            crate::public_error::ErrorCode::SettingsLogLevel,
+            format!("日志级别设置无效：`{other}`。"),
+        )),
     }
 }
 
@@ -394,8 +459,11 @@ fn required_proxy_url(value: Option<&str>) -> BdlResult<&str> {
     value
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| crate::error::BdlError::Planning {
-            message: "手动设置代理时，请填写代理地址。".into(),
+        .ok_or_else(|| {
+            crate::error::BdlError::classified(
+                crate::public_error::ErrorCode::SettingsProxyInvalid,
+                "手动设置代理时，请填写代理地址。",
+            )
         })
 }
 
@@ -403,21 +471,26 @@ fn validate_proxy_url(value: Option<&str>) -> BdlResult<()> {
     let Some(value) = value else {
         return Ok(());
     };
-    let parsed = url::Url::parse(value).map_err(|error| crate::error::BdlError::Planning {
-        message: format!("代理地址无效：{error}"),
+    let parsed = url::Url::parse(value).map_err(|error| {
+        crate::error::BdlError::classified(
+            crate::public_error::ErrorCode::SettingsProxyInvalid,
+            format!("代理地址无效：{error}"),
+        )
     })?;
     if matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h")
         && (parsed.host_str().is_none() || parsed.fragment().is_some() || parsed.query().is_some())
     {
-        return Err(crate::error::BdlError::Planning {
-            message: "代理地址须包含主机，且不能包含查询参数或片段。".into(),
-        });
+        return Err(crate::error::BdlError::classified(
+            crate::public_error::ErrorCode::SettingsProxyInvalid,
+            "代理地址须包含主机，且不能包含查询参数或片段。",
+        ));
     }
     match parsed.scheme() {
         "http" | "https" | "socks5" | "socks5h" => Ok(()),
-        scheme => Err(crate::error::BdlError::Planning {
-            message: format!("代理地址协议不支持：`{scheme}`。"),
-        }),
+        scheme => Err(crate::error::BdlError::classified(
+            crate::public_error::ErrorCode::SettingsProxyInvalid,
+            format!("代理地址协议不支持：`{scheme}`。"),
+        )),
     }
 }
 
@@ -431,20 +504,32 @@ fn normalize_segment_count(value: usize) -> usize {
 fn validate_segment_count(value: usize) -> BdlResult<()> {
     match value {
         1 | 2 | 4 | 8 => Ok(()),
-        other => Err(crate::error::BdlError::Planning {
-            message: format!("单任务分段数设置无效：`{other}`。"),
-        }),
+        other => Err(crate::error::BdlError::classified(
+            crate::public_error::ErrorCode::SettingsSegments,
+            format!("单任务分段数设置无效：`{other}`。"),
+        )),
     }
 }
 
-pub fn validate_speed_limit(value: Option<u64>, label: &str) -> BdlResult<()> {
+pub enum SpeedLimitScope {
+    Global,
+    Task,
+}
+
+pub fn validate_speed_limit(value: Option<u64>, scope: SpeedLimitScope) -> BdlResult<()> {
     let Some(value) = value else {
         return Ok(());
     };
     if value == 0 || value > MAX_SPEED_LIMIT_BYTES_PER_SECOND {
-        return Err(crate::error::BdlError::Planning {
-            message: format!("{label}必须大于 0 且不超过 10 GiB/s。"),
-        });
+        use crate::public_error::ErrorCode;
+        let (code, label) = match scope {
+            SpeedLimitScope::Global => (ErrorCode::SettingsSpeedLimit, "全局下载限速"),
+            SpeedLimitScope::Task => (ErrorCode::SettingsTaskSpeedLimit, "单任务下载限速"),
+        };
+        return Err(crate::error::BdlError::classified(
+            code,
+            format!("{label}必须大于 0 且不超过 10 GiB/s，收到 {value} B/s。"),
+        ));
     }
     Ok(())
 }
@@ -461,6 +546,7 @@ mod naming_preset_tests {
             id: "favorite".into(),
             name: "收藏".into(),
             template: "{title}.{ext}".into(),
+            template_version: LEGACY_NAMING_VERSION,
         });
         settings.validate().unwrap();
         let restored: AppSettings =
@@ -482,26 +568,10 @@ mod parse_rules_tests {
     #[test]
     fn pagination_rules_default_and_validate() {
         let settings: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(settings.parse_rules.pages_per_round, 3);
         assert_eq!(settings.parse_rules.interval_seconds, 1);
-        assert_eq!(settings.parse_rules.rest_seconds, 3);
         settings.validate().unwrap();
-        for rules in [
-            ParseRules {
-                pages_per_round: 0,
-                ..Default::default()
-            },
-            ParseRules {
-                interval_seconds: 8,
-                rest_seconds: 3,
-                ..Default::default()
-            },
-            ParseRules {
-                rest_seconds: 121,
-                ..Default::default()
-            },
-        ] {
-            assert!(rules.validate().is_err());
+        for interval_seconds in [0, 121] {
+            assert!(ParseRules { interval_seconds }.validate().is_err());
         }
     }
 }
