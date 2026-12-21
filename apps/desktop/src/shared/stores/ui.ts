@@ -1,15 +1,24 @@
 import { defineStore } from 'pinia'
-import { FEEDBACK_AUTO_DISMISS_MS } from './feedback'
-import type { SettingsDetailPage, SettingsSectionId } from '../features/settings/settingsSections'
-import { settingsSections } from '../features/settings/settingsCatalog'
+import { FEEDBACK_AUTO_DISMISS_MS, type NoticeTone } from './feedback'
+import type { DesktopSettingsSection, SettingsDetailPage, SettingsTarget } from '../features/settings/settingsSections'
 
 export type AppTab = 'parse' | 'library' | 'transfer' | 'settings' | 'about'
-export type MobileSettingsPage = 'overview' | SettingsDetailPage
+export type MediaListScope = 'parse' | 'library' | 'transfer'
+export type MediaListView = 'cards' | 'list'
 type NavigationGuard = (leave: () => void) => void
+
+function readMediaListView(scope: MediaListScope): MediaListView {
+  try {
+    return localStorage.getItem(`bdl.media-list-view.${scope}`) === 'list' ? 'list' : 'cards'
+  } catch {
+    return 'cards'
+  }
+}
 
 export interface ToastMessage {
   id: number
-  tone: 'info' | 'success' | 'warning' | 'danger'
+  key: number
+  tone: NoticeTone
   message: string
   action?: ToastAction
 }
@@ -22,8 +31,14 @@ export interface ToastAction {
 export const useUiStore = defineStore('ui', {
   state: () => ({
     activeTab: 'parse' as AppTab,
+    mediaListViews: {
+      parse: readMediaListView('parse'),
+      library: readMediaListView('library'),
+      transfer: readMediaListView('transfer'),
+    },
+    libraryHomeRequest: 0,
     mobilePersonalPage: 'home' as 'home' | 'settings' | 'about',
-    mobileSettingsPath: ['overview'] as MobileSettingsPage[],
+    mobileSettingsPath: [] as SettingsDetailPage[],
     mobileSettingsReturnTab: null as 'parse' | 'library' | null,
     drawerOpen: false,
     dialogOpen: false,
@@ -32,13 +47,22 @@ export const useUiStore = defineStore('ui', {
     loginDialogOpen: false,
     environmentDialogOpen: false,
     settingsNavigationGuard: null as NavigationGuard | null,
-    settingsSection: 'settings-download' as SettingsSectionId,
-    settingsFocusFfmpeg: false,
+    settingsSection: 'general' as DesktopSettingsSection,
+    settingsFocus: null as SettingsTarget | null,
     settingsPresetKind: 'download' as 'download' | 'naming',
   }),
   actions: {
+    setMediaListView(scope: MediaListScope, view: MediaListView) {
+      this.mediaListViews[scope] = view
+      try {
+        localStorage.setItem(`bdl.media-list-view.${scope}`, view)
+      } catch {
+        // The view still applies to the running app.
+      }
+    },
     openPresetSettings(kind: 'download' | 'naming') {
-      this.settingsSection = 'settings-presets'
+      this.settingsSection = 'presets'
+      this.settingsFocus = null
       this.settingsPresetKind = kind
       if (this.activeTab === 'settings' && this.mobilePersonalPage === 'settings') {
         if (this.mobileSettingsPath.at(-1) !== 'presets') this.mobileSettingsPath.push('presets')
@@ -48,19 +72,22 @@ export const useUiStore = defineStore('ui', {
       }
       this.setTab('settings')
     },
-    openMobileSettings(page: MobileSettingsPage) {
+    openMobileSettings(page: SettingsDetailPage) {
       this.mobileSettingsPath = [page]
       this.mobileSettingsReturnTab = null
       this.mobilePersonalPage = 'settings'
     },
-    openSettingsSection(id: SettingsSectionId, focusFfmpeg = false) {
-      const section = settingsSections.find((section) => section.id === id)
-      if (!section) return
+    openSettingsSection(target: SettingsTarget) {
+      const destinations = {
+        ffmpeg: { desktop: 'advanced', mobile: 'saving' },
+        parse: { desktop: 'general', mobile: 'links' },
+        tasks: { desktop: 'download', mobile: 'tasks' },
+      } as const
       const leave = () => {
         const from = this.activeTab
-        this.settingsSection = id
-        this.settingsFocusFfmpeg = focusFfmpeg
-        this.openMobileSettings(section.mobilePage)
+        this.settingsSection = destinations[target].desktop
+        this.settingsFocus = target
+        this.openMobileSettings(destinations[target].mobile)
         if (from === 'parse' || from === 'library') this.mobileSettingsReturnTab = from
         this.activeTab = 'settings'
       }
@@ -83,19 +110,33 @@ export const useUiStore = defineStore('ui', {
     openEnvironmentDialog() {
       this.environmentDialogOpen = true
     },
-    pushToast(message: string, tone: ToastMessage['tone'] = 'info', action?: ToastAction) {
-      const id = this.nextToastId
-      this.toasts.push({ id, message, tone, action })
-      this.nextToastId += 1
-
-      if (tone !== 'danger' && typeof window !== 'undefined') {
-        window.setTimeout(() => {
-          this.removeToast(id)
-        }, FEEDBACK_AUTO_DISMISS_MS)
+    notifyQueued(created: number, skipped: number) {
+      const summary = [created && `已加入队列 ${created} 项`, skipped && `已跳过 ${skipped} 项`].filter(Boolean).join('，')
+      if (!summary) return
+      const action = created && this.activeTab !== 'transfer' ? { label: '查看队列', tab: 'transfer' as const } : undefined
+      this.pushToast(summary, created ? 'success' : 'info', action)
+    },
+    pushToast(message: string, tone: NoticeTone = 'info', action?: ToastAction, duration = FEEDBACK_AUTO_DISMISS_MS) {
+      const id = this.nextToastId++
+      const brief = !action && (tone === 'info' || tone === 'success')
+      const index = this.toasts.findIndex(toast => {
+        if (action?.tab === 'transfer' && tone === 'success' && toast.tone === tone && toast.action?.tab === action.tab && toast.action.label === action.label) return true
+        if (brief) return !toast.action && (toast.tone === 'info' || toast.tone === 'success')
+        return toast.message === message && toast.tone === tone &&
+          toast.action?.tab === action?.tab && toast.action?.label === action?.label
+      })
+      // Reuse the visible card, but give each update its own expiry.
+      const next = { id, key: this.toasts[index]?.key ?? id, message, tone, action }
+      if (index < 0) this.toasts.unshift(next)
+      else this.toasts[index] = next
+      if (tone !== 'danger' && duration > 0 && typeof window !== 'undefined') {
+        window.setTimeout(() => this.removeToast(id), duration)
       }
+      return id
     },
     removeToast(id: number) {
-      this.toasts = this.toasts.filter((toast) => toast.id !== id)
+      const index = this.toasts.findIndex(toast => toast.id === id)
+      if (index >= 0) this.toasts.splice(index, 1)
     },
   },
 })

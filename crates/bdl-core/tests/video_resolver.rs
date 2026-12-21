@@ -98,6 +98,7 @@ impl VideoApi for CountingVideoApi {
             .expect("calls should lock")
             .push(("view", 0));
         Ok(ResolvedVideo {
+            statistics: None,
             collection: None,
             nfo_metadata: Default::default(),
             aid: 170001,
@@ -105,6 +106,7 @@ impl VideoApi for CountingVideoApi {
             default_cid: 62131,
             title: "large fixture".to_owned(),
             owner_name: None,
+            owner_avatar_url: None,
             owner_mid: None,
             publish_date: None,
             cover_url: None,
@@ -326,6 +328,12 @@ async fn video_resolver_maps_dash_streams_when_requested() -> Result<(), BdlErro
 
     let mut tree = tree;
     tree.groups[0].items[0].collection = Some(bdl_core::model::VideoCollection {
+        cover_url: None,
+        section_cover_url: None,
+        section_episode_count: None,
+        episode: None,
+        episode_count: None,
+        section_count: None,
         season_id: 1,
         title: "合集".into(),
         section: Some("第一章".into()),
@@ -373,7 +381,7 @@ async fn video_resolver_maps_dash_streams_when_requested() -> Result<(), BdlErro
             0,
         )?;
         assert!(queue.iter().all(|task| task.resources.is_empty()));
-        let mut plans = if matches!(kind, SourceKind::Uploader | SourceKind::WatchLater) {
+        let mut plans = if kind == SourceKind::Uploader {
             assert_eq!(queue.len(), 1);
             queue[0]
                 .media_selection
@@ -541,6 +549,7 @@ async fn live_video_resolver_resolves_bv_when_enabled() -> Result<(), BdlError> 
 fn fake_api() -> FakeVideoApi {
     FakeVideoApi {
         video: ResolvedVideo {
+            statistics: None,
             collection: None,
             nfo_metadata: Default::default(),
             aid: 170001,
@@ -548,6 +557,7 @@ fn fake_api() -> FakeVideoApi {
             default_cid: 62131,
             title: "fixture video".to_owned(),
             owner_name: Some("fixture owner".to_owned()),
+            owner_avatar_url: None,
             owner_mid: Some(1001),
             publish_date: Some("2025-12-31".to_owned()),
             cover_url: Some("https://example.invalid/cover.jpg".to_owned()),
@@ -564,6 +574,7 @@ fn fake_api() -> FakeVideoApi {
                 base_url: "https://example.invalid/video.m4s".to_owned(),
                 backup_urls: vec!["https://example.invalid/video-backup.m4s".to_owned()],
                 bandwidth: Some(1_200_000),
+                details: Default::default(),
                 codecs: "avc1.640032".to_owned(),
             }],
             audio: vec![ResolvedDashStream {
@@ -571,6 +582,7 @@ fn fake_api() -> FakeVideoApi {
                 base_url: "https://example.invalid/audio.m4s".to_owned(),
                 backup_urls: Vec::new(),
                 bandwidth: Some(192_000),
+                details: Default::default(),
                 codecs: "mp4a.40.2".to_owned(),
             }],
         },

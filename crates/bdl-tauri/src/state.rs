@@ -1,3 +1,4 @@
+use crate::queue_view::QueueTaskSnapshot;
 use bdl_core::public_error::ErrorCode;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -32,8 +33,8 @@ use bdl_core::resolver::source::SourceResolver;
 use bdl_core::resolver::uploader::UploaderResolver;
 use bdl_core::resolver::video::VideoResolver;
 use bdl_core::resolver::{ResolveOptions, Resolver};
-use bdl_core::settings::{AppSettings, validate_speed_limit};
-use bdl_core::storage::TaskStorage;
+use bdl_core::settings::{AppSettings, ProxyMode, validate_speed_limit};
+use bdl_core::storage::{PreparationWrite, TaskStorage};
 use bdl_core::{BdlError, BdlResult};
 use chrono::{DateTime, Utc};
 use tokio::sync::Notify;
@@ -57,9 +58,9 @@ pub use crate::queue_coordinator::{
     DuplicateTaskEnqueueResult, DuplicateTaskMatch, StartupRecoverySnapshot,
 };
 use crate::queue_coordinator::{
-    append_new_tasks, dedupe_tasks_by_id, duplicate_task_matches, ignores_status_transition,
+    ManualRetry, RetryReservations, TaskQueue, clear_media_urls, ignores_status_transition,
     prepare_duplicate_copies, prepare_startup_recovery, reserve_queued_paths,
-    reset_interrupted_resources, reset_task_for_retry,
+    reset_interrupted_resources, reset_task_for_retry, validate_restart,
 };
 use crate::secure_store::SecureStore;
 use crate::task_execution::TaskExecutionBackend;
@@ -67,8 +68,8 @@ use crate::task_execution::TaskExecutionBackend;
 pub struct AppState {
     pub(crate) parse_pacer: crate::parse_pacing::ParsePacer,
     pub(crate) parse_control: crate::parse_control::ParseControl,
-    resolver_client: Mutex<Option<(u64, Arc<bpi_rs::BpiClient>)>>,
-    pub(crate) queue: Mutex<Vec<DownloadTask>>,
+    resolver_client: Mutex<Option<CachedResolverClient>>,
+    pub(crate) queue: Mutex<TaskQueue>,
     pub(crate) storage: Mutex<TaskStorage>,
     pub(crate) preparations: crate::preparation::PreparationRegistry,
     settings: Mutex<SettingsSnapshot>,
@@ -98,11 +99,11 @@ pub struct AppState {
     _queue_owner: fs::File,
 }
 
-#[derive(serde::Serialize)]
-pub struct QueueTaskSnapshot {
-    #[serde(flatten)]
-    pub task: DownloadTask,
-    pub completed_at: Option<String>,
+struct CachedResolverClient {
+    account_revision: u64,
+    proxy_mode: ProxyMode,
+    proxy_url: Option<String>,
+    client: Arc<bpi_rs::BpiClient>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,7 +121,7 @@ pub struct PreparedSelection {
 }
 
 pub(crate) struct QueueEdit<'a> {
-    current: std::sync::MutexGuard<'a, Vec<DownloadTask>>,
+    current: std::sync::MutexGuard<'a, TaskQueue>,
     next: Vec<DownloadTask>,
 }
 
@@ -230,7 +231,7 @@ impl AppState {
             parse_pacer: Default::default(),
             parse_control: Default::default(),
             resolver_client: Default::default(),
-            queue: Mutex::new(queue),
+            queue: Mutex::new(queue.into()),
             storage: Mutex::new(storage),
             preparations,
             global_limiter: Arc::new(BandwidthLimiter::new(
@@ -293,8 +294,13 @@ impl AppState {
                         // paged sources behave exactly like their full URLs.
                         let classified = match classified {
                             ClassifiedInput::ShortUrl(url) => {
+                                let (proxy_mode, proxy_url) = self.resolver_proxy()?;
                                 SourceResolver::from_bpi_client(self.shared_resolver_client()?)
-                                    .expand_short_url(&url)
+                                    .expand_short_url_with_proxy(
+                                        &url,
+                                        proxy_mode,
+                                        proxy_url.as_deref(),
+                                    )
                                     .await?
                             }
                             input => input,
@@ -305,12 +311,8 @@ impl AppState {
                                 if let Some(collection) =
                                     resolver.collection_hint(&classified).await?
                                 {
-                                    let raw_url = format!(
-                                        "https://space.bilibili.com/{}/lists/{}?type=season",
-                                        collection.mid, collection.season_id
-                                    );
                                     self.collection_resolver()?
-                                        .resolve(ClassifiedInput::Collection { raw_url }, options)
+                                        .resolve_video_collection(collection)
                                         .await?
                                 } else {
                                     resolver.resolve(classified, options).await?
@@ -381,20 +383,6 @@ impl AppState {
         Ok(tree)
     }
 
-    pub async fn parse_source_all(
-        &self,
-        input: &str,
-        fetch_streams: bool,
-    ) -> BdlResult<NormalizedSourceTree> {
-        let tree = self.parse_source(input, fetch_streams).await?;
-        if tree.source.has_more {
-            self.load_all(tree, None, &uuid::Uuid::new_v4().to_string())
-                .await
-        } else {
-            Ok(tree)
-        }
-    }
-
     pub async fn parse_source_for_workspace(
         &self,
         input: &str,
@@ -416,8 +404,8 @@ impl AppState {
         policy: DuplicateTaskPolicy,
         naming_strategy: DuplicateNamingStrategy,
     ) -> BdlResult<DuplicateTaskEnqueueResult> {
-        self.enqueue_tasks(tasks, policy, naming_strategy, |queue, _| {
-            self.persist_queue_edit(queue)
+        self.enqueue_tasks(tasks, policy, naming_strategy, |result| {
+            self.persist_queue(&[], &result.inserted)
         })
     }
 
@@ -427,23 +415,14 @@ impl AppState {
         policy: DuplicateTaskPolicy,
         naming_strategy: DuplicateNamingStrategy,
         job_id: &str,
-        record: impl FnOnce(&DuplicateTaskEnqueueResult) -> BdlResult<(&'static str, serde_json::Value)>,
+        record: impl FnOnce(&DuplicateTaskEnqueueResult) -> BdlResult<PreparationWrite>,
     ) -> BdlResult<DuplicateTaskEnqueueResult> {
-        self.enqueue_tasks(tasks, policy, naming_strategy, |queue, result| {
-            let (status, serialized) = record(result)?;
+        self.enqueue_tasks(tasks, policy, naming_strategy, |result| {
+            let write = record(result)?;
             self.storage
                 .lock()
                 .map_err(|_| state_poisoned("storage"))?
-                .apply_queue_preparation(
-                    &queue.current,
-                    &queue.next,
-                    job_id,
-                    status,
-                    &serialized,
-                )?;
-            if *queue.current != queue.next {
-                self.install_queue_edit(queue);
-            }
+                .append_prepared_tasks(&result.inserted, job_id, write)?;
             Ok(())
         })
     }
@@ -453,17 +432,16 @@ impl AppState {
         mut tasks: Vec<DownloadTask>,
         policy: DuplicateTaskPolicy,
         naming_strategy: DuplicateNamingStrategy,
-        persist: impl FnOnce(&mut QueueEdit<'_>, &DuplicateTaskEnqueueResult) -> BdlResult<()>,
+        persist: impl FnOnce(&DuplicateTaskEnqueueResult) -> BdlResult<()>,
     ) -> BdlResult<DuplicateTaskEnqueueResult> {
-        let mut queue = self.queue_edit()?;
+        let mut queue = self.queue.lock().map_err(|_| state_poisoned("queue"))?;
         if self.file_cleanup_active.load(Ordering::SeqCst) {
             return Err(BdlError::classified(
                 ErrorCode::QueueCleanupInProgress,
                 "正在清理文件，请稍后创建任务。",
             ));
         }
-        dedupe_tasks_by_id(&mut queue);
-        let duplicates = duplicate_task_matches(&tasks, &queue);
+        let duplicates = queue.duplicates(&tasks);
 
         if policy == DuplicateTaskPolicy::Ask && !duplicates.is_empty() {
             let outcome = DuplicateTaskEnqueueResult {
@@ -472,7 +450,7 @@ impl AppState {
                 requires_confirmation: true,
                 skipped_existing: 0,
             };
-            persist(&mut queue, &outcome)?;
+            persist(&outcome)?;
             return Ok(outcome);
         }
 
@@ -484,10 +462,10 @@ impl AppState {
                     .collect::<HashSet<_>>();
                 tasks.retain(|task| !duplicate_ids.contains(task.id.as_str()));
             }
-            DuplicateTaskPolicy::Create => {
+            DuplicateTaskPolicy::Create if !duplicates.is_empty() => {
                 tasks = prepare_duplicate_copies(tasks, &queue)?;
             }
-            DuplicateTaskPolicy::Ask => {}
+            DuplicateTaskPolicy::Ask | DuplicateTaskPolicy::Create => {}
         }
 
         let planned_count = tasks.len();
@@ -511,14 +489,19 @@ impl AppState {
             reserve_queued_paths(tasks, &reservations, naming_strategy)?
         };
         let skipped_existing = planned_count - tasks.len();
-        let inserted = append_new_tasks(&mut queue, tasks);
+        let inserted = queue.new_tasks(tasks);
         let outcome = DuplicateTaskEnqueueResult {
             inserted,
             duplicates,
             requires_confirmation: false,
             skipped_existing,
         };
-        persist(&mut queue, &outcome)?;
+        // This transaction is append-only: no existing row or sort key changes.
+        persist(&outcome)?;
+        if !outcome.inserted.is_empty() {
+            queue.append(outcome.inserted.iter().cloned());
+            self.queue_revision.fetch_add(1, Ordering::Release);
+        }
         Ok(outcome)
     }
 
@@ -734,6 +717,9 @@ impl AppState {
             })?;
 
         let current = queue[task_index].status;
+        if status.can_start() {
+            validate_restart(current, false)?;
+        }
         if ignores_status_transition(current, status) {
             return Ok(queue[task_index].clone());
         }
@@ -768,9 +754,18 @@ impl AppState {
         &self,
         task_ids: &[String],
         status: TaskStatus,
-        retry: bool,
+        retry: Option<ManualRetry>,
     ) -> BdlResult<crate::queue_coordinator::QueueMutationResult> {
         let mut queue = self.queue_edit()?;
+        let mut reservations = if let Some(mode) = retry {
+            let removing = self
+                .removals
+                .lock()
+                .map_err(|_| state_poisoned("removals"))?;
+            Some((mode, RetryReservations::new(&queue, &removing)))
+        } else {
+            None
+        };
         let indices: HashMap<_, _> = queue
             .iter()
             .enumerate()
@@ -792,15 +787,24 @@ impl AppState {
                 ));
                 continue;
             };
-            if (status.can_start() || retry)
+            if (status.can_start() || retry.is_some())
                 && let Err(error) = self.ensure_not_removing(id)
             {
                 result.failed.push((id.clone(), error));
                 continue;
             }
             let task = &mut queue[index];
-            if retry {
-                reset_task_for_retry(task);
+            if (status.can_start() || retry.is_some())
+                && let Err(error) = validate_restart(task.status, retry.is_some())
+            {
+                result.failed.push((id.clone(), error));
+                continue;
+            }
+            if let Some((mode, paths)) = &mut reservations {
+                if let Err(error) = paths.restart(task, *mode) {
+                    result.failed.push((id.clone(), error));
+                    continue;
+                }
             } else {
                 if ignores_status_transition(task.status, status) {
                     result.failed.push((
@@ -820,7 +824,11 @@ impl AppState {
             }
             result.updated.push(task.clone());
         }
-        self.persist_queue_edit(&mut queue)?;
+        if retry.is_some() && !result.updated.is_empty() {
+            self.persist_manual_retry(&mut queue, &result.updated)?;
+        } else {
+            self.persist_queue_edit(&mut queue)?;
+        }
         if matches!(status, TaskStatus::Paused | TaskStatus::Cancelled)
             && !result.updated.is_empty()
         {
@@ -870,15 +878,12 @@ impl AppState {
         status: ResourceStatus,
     ) -> BdlResult<DownloadTask> {
         let mut queue = self.queue.lock().map_err(|_| state_poisoned("queue"))?;
-        let current = queue
-            .iter_mut()
-            .find(|task| task.id == task_id)
-            .ok_or_else(|| {
-                BdlError::classified(
-                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
-                    format!("任务 `{task_id}` 不存在。"),
-                )
-            })?;
+        let current = queue.get_task_mut(task_id).ok_or_else(|| {
+            BdlError::classified(
+                bdl_core::public_error::ErrorCode::QueueTaskMissing,
+                format!("任务 `{task_id}` 不存在。"),
+            )
+        })?;
         let mut task = current.clone();
         let resource = task
             .resources
@@ -891,28 +896,83 @@ impl AppState {
                 )
             })?;
 
-        resource.status = status;
+        // Pause, cancel and immediate resume may race a fetch result. Resolve
+        // the interrupted resource against the queue under this same lock.
+        resource.status = match (current.status, status) {
+            (TaskStatus::Waiting, ResourceStatus::Downloading | ResourceStatus::Failed) => {
+                ResourceStatus::Pending
+            }
+            (TaskStatus::Paused, ResourceStatus::Downloading | ResourceStatus::Failed) => {
+                ResourceStatus::Paused
+            }
+            (TaskStatus::Cancelled, ResourceStatus::Downloading | ResourceStatus::Failed) => {
+                ResourceStatus::Cancelled
+            }
+            _ => status,
+        };
         self.persist_task_update(current, task)
     }
 
     pub fn retry_task(&self, task_id: &str) -> BdlResult<DownloadTask> {
-        let mut queue = self.queue_edit()?;
-        self.ensure_not_removing(task_id)?;
-        let task_index = queue
-            .iter()
-            .position(|task| task.id == task_id)
-            .ok_or_else(|| {
-                BdlError::classified(
-                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
-                    format!("任务 `{task_id}` 不存在。"),
-                )
-            })?;
+        self.retry_task_with_mode(task_id, ManualRetry::ReuseUrls)
+    }
 
-        reset_task_for_retry(&mut queue[task_index]);
+    pub(crate) fn retry_task_with_mode(
+        &self,
+        task_id: &str,
+        mode: ManualRetry,
+    ) -> BdlResult<DownloadTask> {
+        let mut result =
+            self.bulk_update_tasks(&[task_id.to_owned()], TaskStatus::Waiting, Some(mode))?;
+        if let Some((_, error)) = result.failed.pop() {
+            return Err(error);
+        }
+        result
+            .updated
+            .pop()
+            .ok_or_else(|| BdlError::classified(ErrorCode::QueueTaskMissing, "任务不存在。"))
+    }
 
-        let task = queue[task_index].clone();
-        self.persist_queue_edit(&mut queue)?;
-        Ok(task)
+    fn persist_manual_retry(
+        &self,
+        queue: &mut QueueEdit<'_>,
+        retried: &[DownloadTask],
+    ) -> BdlResult<()> {
+        self.storage
+            .lock()
+            .map_err(|_| state_poisoned("storage"))?
+            .apply_manual_retry(&queue.current, &queue.next, retried)?;
+        self.install_queue_edit(queue);
+        Ok(())
+    }
+
+    pub(crate) fn reserve_url_refresh(
+        &self,
+        task_id: &str,
+        cancel: &FetchCancelToken,
+        limit: u8,
+    ) -> BdlResult<Option<u8>> {
+        let queue = self.queue.lock().map_err(|_| state_poisoned("queue"))?;
+        if cancel.is_cancelled()
+            || !queue.iter().any(|task| {
+                task.id == task_id
+                    && task.status == TaskStatus::Downloading
+                    && task.can_resolve_media_urls()
+                    && task.resources.iter().any(|resource| {
+                        resource.status == ResourceStatus::Failed
+                            && matches!(
+                                resource.intent,
+                                DownloadResourceIntent::Video | DownloadResourceIntent::Audio
+                            )
+                    })
+            })
+        {
+            return Ok(None);
+        }
+        self.storage
+            .lock()
+            .map_err(|_| state_poisoned("storage"))?
+            .reserve_url_refresh(task_id, limit)
     }
 
     pub(crate) fn finish_task_attempt(
@@ -1031,15 +1091,14 @@ impl AppState {
         };
 
         self.check_account_revision(account_revision)?;
-        self.replace_task_media_urls(task_id, video, audio)
+        self.replace_task_media_urls(&task, video, audio)
     }
 
     pub fn task_status(&self, task_id: &str) -> BdlResult<TaskStatus> {
         self.queue
             .lock()
             .map_err(|_| state_poisoned("queue"))?
-            .iter()
-            .find(|task| task.id == task_id)
+            .get_task(task_id)
             .map(|task| task.status)
             .ok_or_else(|| {
                 BdlError::classified(
@@ -1053,6 +1112,14 @@ impl AppState {
         self.remove_idle_task(task_id)
     }
 
+    pub fn queue_overviews(&self) -> BdlResult<Vec<crate::queue_view::TaskOverview>> {
+        let queue = self.queue.lock().map_err(|_| state_poisoned("queue"))?;
+        Ok(queue
+            .iter()
+            .map(crate::queue_view::TaskOverview::from)
+            .collect())
+    }
+
     pub fn queue_snapshot(&self) -> BdlResult<Vec<DownloadTask>> {
         Ok(self
             .queue
@@ -1062,21 +1129,23 @@ impl AppState {
     }
 
     pub fn queue_snapshot_with_completion(&self) -> BdlResult<Vec<QueueTaskSnapshot>> {
-        let tasks = self.queue_snapshot()?;
+        let tasks = self.queue.lock().map_err(|_| state_poisoned("queue"))?;
         let mut times: HashMap<_, _> = self
             .storage
             .lock()
             .map_err(|_| state_poisoned("storage"))?
             .completed_queue_times()?;
         Ok(tasks
-            .into_iter()
+            .iter()
             .map(|task| {
                 let completed_at = if task.status == TaskStatus::Completed {
                     times.remove(&task.id)
                 } else {
                     None
                 };
-                QueueTaskSnapshot { task, completed_at }
+                let mut view = QueueTaskSnapshot::from(task);
+                view.completed_at = completed_at;
+                view
             })
             .collect())
     }
@@ -1085,8 +1154,7 @@ impl AppState {
         self.queue
             .lock()
             .map_err(|_| state_poisoned("queue"))?
-            .iter()
-            .find(|task| task.id == task_id)
+            .get_task(task_id)
             .cloned()
             .ok_or_else(|| {
                 BdlError::classified(
@@ -1265,7 +1333,7 @@ impl AppState {
         token: &FetchCancelToken,
     ) -> BdlResult<Option<DownloadTask>> {
         let mut queue = self.queue.lock().map_err(|_| state_poisoned("queue"))?;
-        let Some(current) = queue.iter_mut().find(|task| task.id == task_id) else {
+        let Some(current) = queue.get_task_mut(task_id) else {
             return Ok(None);
         };
         if current.status != expected || token.is_cancelled() {
@@ -1278,22 +1346,23 @@ impl AppState {
 
     fn replace_task_media_urls(
         &self,
-        task_id: &str,
+        expected: &DownloadTask,
         video: Option<&MediaStream>,
         audio: Option<&MediaStream>,
     ) -> BdlResult<DownloadTask> {
-        let mut queue = self.queue_edit()?;
-        let task_index = queue
-            .iter()
-            .position(|task| task.id == task_id)
-            .ok_or_else(|| {
-                BdlError::classified(
-                    bdl_core::public_error::ErrorCode::QueueTaskMissing,
-                    format!("任务 `{task_id}` 不存在。"),
-                )
-            })?;
-
-        for resource in &mut queue[task_index].resources {
+        let mut queue = self.queue.lock().map_err(|_| state_poisoned("queue"))?;
+        let current = queue
+            .get_task_mut(&expected.id)
+            .ok_or_else(|| BdlError::classified(ErrorCode::QueueTaskMissing, "任务不存在。"))?;
+        // A response belongs to the attempt and part it was requested for.
+        if current != expected {
+            return Err(BdlError::classified(
+                ErrorCode::QueueTransitionBlocked,
+                "任务已变化，已停止刷新下载地址。",
+            ));
+        }
+        let mut task = current.clone();
+        for resource in &mut task.resources {
             let stream = match resource.intent {
                 DownloadResourceIntent::Video => video,
                 DownloadResourceIntent::Audio => audio,
@@ -1310,11 +1379,9 @@ impl AppState {
         }
 
         if let Some(audio) = audio {
-            queue[task_index].media_selection.audio_bandwidth = audio.bandwidth;
+            task.media_selection.audio_bandwidth = audio.bandwidth;
         }
-        let task = queue[task_index].clone();
-        self.persist_queue_edit(&mut queue)?;
-        Ok(task)
+        self.persist_task_update(current, task)
     }
 
     pub fn append_task_log(&self, mut entry: QueueLogEntry) -> BdlResult<QueueLogEntry> {
@@ -1482,13 +1549,6 @@ impl AppState {
         Ok(startup_recovery.clone())
     }
 
-    pub fn update_settings(&self, settings: SettingsSnapshot) -> BdlResult<SettingsSnapshot> {
-        self.edit_settings(move |current| {
-            *current = settings;
-            Ok(())
-        })
-    }
-
     pub fn edit_settings(
         &self,
         edit: impl FnOnce(&mut SettingsSnapshot) -> BdlResult<()>,
@@ -1603,6 +1663,21 @@ impl AppState {
         self.clear_account_state_locked()
     }
 
+    pub async fn playback_history(
+        &self,
+        cursor: Option<bdl_core::account::PlaybackCursor>,
+    ) -> BdlResult<bdl_core::account::PlaybackHistoryPage> {
+        let revision = self.account_session_revision.load(Ordering::SeqCst);
+        let cookie = self.account_cookie()?.ok_or_else(|| BdlError::Account {
+            message: "请先登录，再查看播放历史。".into(),
+        })?;
+        let page = bdl_core::account::playback_history_page(&cookie, cursor).await?;
+        if revision != self.account_session_revision.load(Ordering::SeqCst) {
+            return Err(account_session_changed());
+        }
+        Ok(page)
+    }
+
     pub async fn account_library(
         &self,
         kind: AccountLibraryFolderKind,
@@ -1611,7 +1686,7 @@ impl AppState {
     ) -> BdlResult<AccountLibraryPage> {
         if page == 0 || !(1..=50).contains(&page_size) {
             return Err(BdlError::Account {
-                message: "内容库分页参数无效。".to_owned(),
+                message: "收藏分页参数无效。".to_owned(),
             });
         }
         let revision = self.account_session_revision.load(Ordering::SeqCst);
@@ -1778,7 +1853,7 @@ impl AppState {
     }
 
     pub(crate) fn persist_queue_edit(&self, queue: &mut QueueEdit<'_>) -> BdlResult<()> {
-        if *queue.current == queue.next {
+        if **queue.current == queue.next {
             return Ok(());
         }
         self.persist_queue(&queue.current, &queue.next)?;
@@ -1803,7 +1878,7 @@ impl AppState {
     }
 
     fn install_queue_edit(&self, queue: &mut QueueEdit<'_>) {
-        queue.current.clone_from(&queue.next);
+        *queue.current = std::mem::take(&mut queue.next).into();
         self.queue_revision.fetch_add(1, Ordering::Release);
     }
 
@@ -1867,6 +1942,30 @@ impl AppState {
             .resolve_source_page(tree, next_page_request(tree)?)
             .await?;
         append_source_page(tree, page)
+    }
+
+    pub(crate) async fn load_collection_section(
+        &self,
+        tree: &NormalizedSourceTree,
+        group_id: &str,
+        operation_id: &str,
+    ) -> BdlResult<NormalizedSourceTree> {
+        let ids = collection_ids(tree)?;
+        let resolver = self.collection_resolver()?;
+        let operation = self.parse_control.begin(operation_id, "load_section");
+        operation.target(format!(
+            "source_id={} group_id={group_id}",
+            tree.source.id.0
+        ));
+        operation
+            .run(self.parse_pacer.run_retry(
+                Some(self.settings()?.parse_rules),
+                crate::parse_pacing::CooldownBehavior::Report,
+                || resolver.resolve_section(tree, ids, group_id),
+                |_| true,
+                |phase| operation.phase(phase),
+            ))
+            .await
     }
 
     pub(crate) async fn resolve_source_page(
@@ -1958,19 +2057,37 @@ impl AppState {
         self.parse_control.progress(source_id)
     }
 
+    fn resolver_proxy(&self) -> BdlResult<(ProxyMode, Option<String>)> {
+        let settings = self
+            .settings
+            .lock()
+            .map_err(|_| state_poisoned("settings"))?;
+        let url = if settings.proxy_mode == ProxyMode::Custom {
+            settings.proxy_url.clone()
+        } else {
+            None
+        };
+        Ok((settings.proxy_mode, url))
+    }
+
     pub(crate) fn shared_resolver_client(&self) -> BdlResult<Arc<bpi_rs::BpiClient>> {
         let revision = self.account_session_revision.load(Ordering::SeqCst);
+        let (proxy_mode, proxy_url) = self.resolver_proxy()?;
         let mut cached = self
             .resolver_client
             .lock()
             .map_err(|_| state_poisoned("resolver_client"))?;
-        if let Some((_, client)) = cached
-            .as_ref()
-            .filter(|(cached_revision, _)| *cached_revision == revision)
-        {
-            return Ok(client.clone());
+        if let Some(cached) = cached.as_ref().filter(|cached| {
+            cached.account_revision == revision
+                && cached.proxy_mode == proxy_mode
+                && cached.proxy_url == proxy_url
+        }) {
+            return Ok(cached.client.clone());
         }
-        let mut builder = bpi_rs::BpiClient::builder().timeout(std::time::Duration::from_secs(20));
+        let mut builder = proxy_mode.configure_bilibili_client(
+            bpi_rs::BpiClient::builder().timeout(Duration::from_secs(20)),
+            proxy_url.as_deref(),
+        )?;
         if let Some(cookie) = self.account_cookie()? {
             builder = builder.cookie(cookie);
         }
@@ -1979,7 +2096,12 @@ impl AppState {
                 .build()
                 .map_err(|error| BdlError::Bpi(error.to_string()))?,
         );
-        *cached = Some((revision, client.clone()));
+        *cached = Some(CachedResolverClient {
+            account_revision: revision,
+            proxy_mode,
+            proxy_url,
+            client: client.clone(),
+        });
         Ok(client)
     }
 
@@ -2078,7 +2200,7 @@ fn state_poisoned(name: &'static str) -> BdlError {
 
 fn account_session_changed() -> BdlError {
     BdlError::Account {
-        message: "账号已切换，请重新加载内容库。".to_owned(),
+        message: "账号已切换，请重新加载收藏。".to_owned(),
     }
 }
 
@@ -2124,12 +2246,18 @@ fn load_settings(path: &PathBuf) -> BdlResult<SettingsSnapshot> {
     }
 }
 
-fn save_settings(path: &PathBuf, settings: &SettingsSnapshot) -> BdlResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    fs::write(path, serde_json::to_string_pretty(settings)?)?;
+fn save_settings(path: &std::path::Path, settings: &SettingsSnapshot) -> BdlResult<()> {
+    let parent = path.parent().expect("settings file has a data directory");
+    fs::create_dir_all(parent).path_context("create_settings_directory", parent)?;
+    let mut file =
+        tempfile::NamedTempFile::new_in(parent).path_context("create_settings_temp", parent)?;
+    serde_json::to_writer_pretty(&mut file, settings)?;
+    file.as_file()
+        .sync_all()
+        .path_context("sync_settings", file.path())?;
+    file.persist(path)
+        .map_err(|error| error.error)
+        .path_context("replace_settings", path)?;
     Ok(())
 }
 
@@ -2167,7 +2295,7 @@ fn advance_post(task: &mut DownloadTask, completed: bool) {
         if completed {
             let mut finished = task.clone();
             finished.status = TaskStatus::Completed;
-            clear_part_media_urls(&mut finished);
+            clear_media_urls(&mut finished.resources);
             post.finished.push(finished);
         }
         if let Some(mut next) = post.replay.pop_front() {
@@ -2200,18 +2328,6 @@ fn advance_post(task: &mut DownloadTask, completed: bool) {
     };
     if post.total > 1 || task.status == TaskStatus::Cancelled {
         task.media_selection.post = Some(post);
-    }
-}
-
-pub(crate) fn clear_part_media_urls(task: &mut DownloadTask) {
-    for resource in task.resources.iter_mut().filter(|resource| {
-        matches!(
-            resource.intent,
-            DownloadResourceIntent::Video | DownloadResourceIntent::Audio
-        )
-    }) {
-        resource.current_urls.clear();
-        resource.headers.clear();
     }
 }
 
@@ -2411,12 +2527,13 @@ fn source_kind_name(kind: SourceKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccountCookieCache, AppState, PartHydrationRequest, StartupRecoverySnapshot,
-        append_new_tasks, append_source_page, dedupe_tasks_by_id, hydrate_placeholder_part,
-        load_account_snapshot, merge_browsed_page, next_page_request, normalize_selected_part_ids,
-        prepare_startup_recovery, remap_selected_part_ids, select_startup_data_dir,
-        select_task_stream, should_continue_loading, task_media_refresh_ids,
+        AccountCookieCache, AppState, PartHydrationRequest, StartupRecoverySnapshot, TaskQueue,
+        append_source_page, hydrate_placeholder_part, load_account_snapshot, merge_browsed_page,
+        next_page_request, normalize_selected_part_ids, prepare_startup_recovery,
+        remap_selected_part_ids, select_startup_data_dir, select_task_stream,
+        should_continue_loading, task_media_refresh_ids,
     };
+    use crate::queue_coordinator::ManualRetry;
     use crate::secure_store::SecureStore;
     use chrono::Utc;
     use std::collections::HashMap;
@@ -2464,7 +2581,7 @@ mod tests {
         let mut ids = tasks.iter().map(|task| task.id.clone()).collect::<Vec<_>>();
         assert!(
             state
-                .bulk_update_tasks(&ids, TaskStatus::Paused, false)
+                .bulk_update_tasks(&ids, TaskStatus::Paused, None)
                 .is_err()
         );
         assert_eq!(state.queue_snapshot().unwrap(), tasks);
@@ -2480,7 +2597,7 @@ mod tests {
         ids.extend(["missing".into(), "task:0".into()]);
         let started = std::time::Instant::now();
         let result = state
-            .bulk_update_tasks(&ids, TaskStatus::Paused, false)
+            .bulk_update_tasks(&ids, TaskStatus::Paused, None)
             .unwrap();
         eprintln!("500-task batch commit: {:?}", started.elapsed());
         assert_eq!(result.updated.len(), 500);
@@ -2591,13 +2708,33 @@ mod tests {
         let state = AppState::new(&preferred, root.join("downloads")).unwrap();
         let mut task = task_with_id("task:owned");
         task.status = TaskStatus::Waiting;
+        let record = serde_json::json!({
+            "id": "preparing", "title": "playlist", "source_id": "source", "input": "fixture",
+            "origin": "parse", "status": "preparing", "processed": 0, "total": 3, "created": 0,
+            "created_task_ids": null, "skipped_existing": 0, "duplicates": [], "created_at": "2026-01-01",
+        });
         state
-            .enqueue_tasks_with_duplicate_policy(
-                vec![task],
-                DuplicateTaskPolicy::Skip,
-                DuplicateNamingStrategy::AppendSuffix,
-            )
+            .storage
+            .lock()
+            .unwrap()
+            .save_preparation_record("preparing", "preparing", &record)
             .unwrap();
+        for processed in 1..=2 {
+            state
+                .enqueue_prepared_tasks(
+                    vec![task.clone()],
+                    DuplicateTaskPolicy::Skip,
+                    DuplicateNamingStrategy::AppendSuffix,
+                    "preparing",
+                    |outcome| {
+                        Ok(bdl_core::storage::PreparationWrite::Batch {
+                            processed,
+                            skipped_existing: outcome.duplicates.len(),
+                        })
+                    },
+                )
+                .unwrap();
+        }
         state.take_next_startable_task().unwrap().unwrap();
         assert!(matches!(
             AppState::new(&preferred, root.join("downloads")),
@@ -2618,6 +2755,25 @@ mod tests {
             reopened.task_status("task:owned").unwrap(),
             TaskStatus::Paused
         );
+        let job = reopened.preparation_jobs().pop().unwrap();
+        assert_eq!(
+            job.status,
+            crate::preparation::PreparationStatus::Interrupted
+        );
+        assert_eq!(
+            (job.processed, job.created, job.skipped_existing),
+            (2, 1, 1)
+        );
+        assert_eq!(job.created_task_ids.unwrap(), ["task:owned"]);
+        assert!(
+            reopened
+                .storage
+                .lock()
+                .unwrap()
+                .preparation_batches("preparing")
+                .unwrap()
+                .is_empty()
+        );
         drop(reopened);
 
         let _ = std::fs::remove_dir_all(root);
@@ -2625,22 +2781,18 @@ mod tests {
 
     #[test]
     fn append_new_tasks_skips_existing_and_incoming_duplicate_ids() {
-        let mut queue = vec![
+        let mut queue = TaskQueue::from(vec![
             task_with_id("task:video:fixture:part:one"),
             task_with_id("task:video:fixture:part:one"),
-        ];
+        ]);
+        assert_eq!(queue.len(), 1);
+        let inserted = queue.new_tasks(vec![
+            task_with_id("task:video:fixture:part:one"),
+            task_with_id("task:video:fixture:part:two"),
+            task_with_id("task:video:fixture:part:two"),
+        ]);
 
-        let removed_duplicates = dedupe_tasks_by_id(&mut queue);
-        let inserted = append_new_tasks(
-            &mut queue,
-            vec![
-                task_with_id("task:video:fixture:part:one"),
-                task_with_id("task:video:fixture:part:two"),
-                task_with_id("task:video:fixture:part:two"),
-            ],
-        );
-
-        assert!(removed_duplicates);
+        queue.append(inserted.iter().cloned());
         assert_eq!(
             queue_ids(&queue),
             ["task:video:fixture:part:one", "task:video:fixture:part:two"]
@@ -2653,6 +2805,8 @@ mod tests {
         let data_dir = temp_state_dir();
         let mut task = task_with_id("task:refresh");
         task.status = TaskStatus::Downloading;
+        task.resources = vec![resource_with_status(ResourceStatus::Downloading)];
+        let pending_refresh = task.clone();
         let state = test_state_with_tasks(&data_dir, vec![task]);
         let token = state.register_task_cancel_token("task:refresh").unwrap();
         state
@@ -2663,6 +2817,20 @@ mod tests {
             .update_task_status("task:refresh", TaskStatus::Waiting)
             .unwrap();
         assert!(state.take_next_startable_task().unwrap().is_none());
+        let stale = media_stream(MediaKind::Video, "https://example.invalid/stale.m4s");
+        assert!(
+            state
+                .replace_task_media_urls(&pending_refresh, Some(&stale), None)
+                .is_err()
+        );
+        let updated = state
+            .update_resource_status("task:refresh", "resource:video", ResourceStatus::Failed)
+            .unwrap();
+        assert_eq!(updated.resources[0].status, ResourceStatus::Pending);
+        assert_eq!(
+            updated.resources[0].current_urls,
+            pending_refresh.resources[0].current_urls
+        );
         assert!(
             state
                 .finish_task_attempt("task:refresh", TaskStatus::Failed, &token, None)
@@ -2733,6 +2901,24 @@ mod tests {
             .unwrap();
         let resumed = state.take_next_startable_task().unwrap().unwrap();
         assert_eq!(resumed.status, TaskStatus::Downloading);
+        assert!(
+            state
+                .update_task_status("task:refresh", TaskStatus::Waiting)
+                .is_err()
+        );
+        assert!(state.retry_task("task:refresh").is_err());
+        assert_eq!(
+            state
+                .bulk_update_tasks(
+                    &["task:refresh".into()],
+                    TaskStatus::Waiting,
+                    Some(ManualRetry::ReuseUrls)
+                )
+                .unwrap()
+                .failed
+                .len(),
+            1
+        );
         let token = state.register_task_cancel_token("task:refresh").unwrap();
         let revision = state.queue_revision();
         state
@@ -2932,14 +3118,17 @@ mod tests {
         let commit =
             || {
                 state.enqueue_prepared_tasks(
-            vec![planned.clone()],
-            DuplicateTaskPolicy::Create,
-            DuplicateNamingStrategy::AppendSuffix,
-            "job",
-            |outcome| Ok(("completed", serde_json::json!({
-                "id": "job", "status": "completed", "created": outcome.inserted.len()
-            }))),
-        )
+                vec![planned.clone()],
+                DuplicateTaskPolicy::Create,
+                DuplicateNamingStrategy::AppendSuffix,
+                "job",
+                |outcome| Ok(bdl_core::storage::PreparationWrite::Snapshot {
+                    status: "completed",
+                    record: serde_json::json!({
+                        "id": "job", "status": "completed", "created": outcome.inserted.len()
+                    }),
+                }),
+            )
             };
         assert!(commit().is_err());
         assert_eq!(state.queue_snapshot().unwrap().len(), 2);
@@ -2984,7 +3173,28 @@ mod tests {
     fn prepare_startup_recovery_pauses_interrupted_tasks_by_default() {
         let mut interrupted = task_with_id("task:interrupted");
         interrupted.status = TaskStatus::Downloading;
-        interrupted.resources = vec![resource_with_status(ResourceStatus::Downloading)];
+        interrupted.refresh_intent = Some(DownloadTaskRefreshIntent {
+            input: DownloadTaskRefreshInput::VideoAid { aid: 123 },
+            cid: 42,
+            page_number: None,
+            cover_url: None,
+            duration_seconds: None,
+        });
+        interrupted.media_selection.audio_codec = Some("aac".to_owned());
+        interrupted.resources = vec![
+            resource_with_status(ResourceStatus::Downloading),
+            resource_with_intent_status(
+                &interrupted.id,
+                DownloadResourceIntent::Audio,
+                ResourceStatus::Completed,
+            ),
+            resource_with_intent_status(
+                &interrupted.id,
+                DownloadResourceIntent::Subtitle,
+                ResourceStatus::Pending,
+            ),
+        ];
+        let before = interrupted.clone();
         let mut completed = task_with_id("task:completed");
         completed.status = TaskStatus::Completed;
         let mut pending_mux = task_with_id("task:pending-mux");
@@ -2998,6 +3208,14 @@ mod tests {
         assert!(!snapshot.auto_recovery_enabled);
         assert_eq!(queue[0].status, TaskStatus::Paused);
         assert_eq!(queue[0].resources[0].status, ResourceStatus::Pending);
+        assert!(queue[0].resources[0].current_urls.is_empty());
+        assert_eq!(
+            queue[0].resources[0].temp_path,
+            before.resources[0].temp_path
+        );
+        assert_eq!(queue[0].resources[1..], before.resources[1..]);
+        assert_eq!(queue[0].refresh_intent, before.refresh_intent);
+        assert_eq!(queue[0].media_selection, before.media_selection);
         assert_eq!(queue[1].status, TaskStatus::Completed);
         assert_eq!(queue[2].status, TaskStatus::Paused);
         assert_eq!(queue[2].resources[0].status, ResourceStatus::Completed);
@@ -3100,6 +3318,160 @@ mod tests {
     }
 
     #[test]
+    fn committed_resume_wakes_idle_queue_even_when_observers_fail() {
+        let data_dir = temp_state_dir();
+        let mut task = task_with_id("paused");
+        task.status = TaskStatus::Paused;
+        let state = test_state_with_tasks(&data_dir, vec![task]);
+        state
+            .update_task_status("paused", TaskStatus::Waiting)
+            .unwrap();
+        let error = crate::commands::CommandError::coded(
+            bdl_core::public_error::ErrorCode::PlatformEventFailed,
+            "injected",
+        );
+        crate::commands::wake_after_commit(Err(error.clone()), Err(error), || {
+            assert!(state.try_start_queue_worker());
+            state
+                .take_next_startable_task_at(Utc::now())
+                .unwrap()
+                .unwrap();
+            state.finish_queue_worker();
+        });
+        assert_eq!(
+            state.task_snapshot("paused").unwrap().status,
+            TaskStatus::Downloading
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn redownload_reserves_all_paths_until_the_new_writer_finishes() {
+        let data_dir = temp_state_dir();
+        let mut first = task_with_id("first");
+        first.status = TaskStatus::Completed;
+        first.resources = vec![resource_with_status(ResourceStatus::Completed)];
+        let mut second = first.clone();
+        second.id = "second".into();
+        second.resources[0].id = "second-video".into();
+        let mut temp_collision = task_with_id("temp-collision");
+        temp_collision
+            .output_path
+            .clone_from(&first.resources[0].temp_path);
+        temp_collision.status = TaskStatus::Completed;
+        let state = test_state_with_tasks(&data_dir, vec![first, second, temp_collision]);
+        let changes = state
+            .bulk_update_tasks(
+                &["first".into(), "second".into()],
+                TaskStatus::Waiting,
+                Some(ManualRetry::ReuseUrls),
+            )
+            .unwrap();
+        assert_eq!(changes.updated.len(), 1);
+        assert_eq!(changes.failed[0].0, "second");
+        let active = state
+            .take_next_startable_task_at(Utc::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.id, "first");
+        assert!(state.retry_task("second").is_err());
+        assert!(state.retry_task("temp-collision").is_err());
+        assert!(
+            state
+                .take_next_startable_task_at(Utc::now())
+                .unwrap()
+                .is_none()
+        );
+        state
+            .update_task_status("first", TaskStatus::Completed)
+            .unwrap();
+        state.clear_task_cancel_token("first").unwrap();
+        state.retry_task("second").unwrap();
+        assert_eq!(
+            state
+                .take_next_startable_task_at(Utc::now())
+                .unwrap()
+                .unwrap()
+                .id,
+            "second"
+        );
+        drop(state);
+        let persisted = TaskStorage::open(data_dir.join("tasks.sqlite"))
+            .unwrap()
+            .load_tasks()
+            .unwrap();
+        assert_eq!(
+            task_by_id(&persisted, "temp-collision").status,
+            TaskStatus::Completed
+        );
+        assert_eq!(
+            task_by_id(&persisted, "second").status,
+            TaskStatus::Downloading
+        );
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn refresh_retry_discards_stale_media_before_pickup_without_losing_completed_resources() {
+        let data_dir = temp_state_dir();
+        let mut failed = task_with_id("expired");
+        failed.refresh_intent = Some(DownloadTaskRefreshIntent {
+            input: DownloadTaskRefreshInput::VideoBvid {
+                bvid: "BV1refresh11".into(),
+            },
+            cid: 42,
+            page_number: None,
+            cover_url: None,
+            duration_seconds: None,
+        });
+        failed.resources = vec![
+            resource_with_intent_status(
+                "expired",
+                DownloadResourceIntent::Video,
+                ResourceStatus::Failed,
+            ),
+            resource_with_intent_status(
+                "expired",
+                DownloadResourceIntent::Cover,
+                ResourceStatus::Completed,
+            ),
+        ];
+        failed.resources[0].headers.push(HeaderPair {
+            name: "Referer".into(),
+            value: "https://example.invalid".into(),
+        });
+        let state = test_state_with_tasks(&data_dir, vec![failed.clone()]);
+        let changes = state
+            .bulk_update_tasks(
+                std::slice::from_ref(&failed.id),
+                TaskStatus::Waiting,
+                Some(ManualRetry::RefreshUrls),
+            )
+            .unwrap();
+        assert_eq!(changes.updated.len(), 1);
+        let claimed = state
+            .take_next_startable_task_at(Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(claimed.can_resolve_media_urls());
+        assert_eq!(claimed.resources[0].status, ResourceStatus::Pending);
+        assert!(claimed.resources[0].current_urls.is_empty());
+        assert!(claimed.resources[0].headers.is_empty());
+        assert_eq!(claimed.resources[1], failed.resources[1]);
+        let video = media_stream(MediaKind::Video, "https://example.invalid/new.m4s");
+        let ready = state
+            .replace_task_media_urls(&claimed, Some(&video), None)
+            .unwrap();
+        assert_eq!(
+            ready.resources[0].current_urls,
+            ["https://example.invalid/new.m4s"]
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
     fn persisted_queue_management_workflows_survive_reload() {
         let data_dir = temp_state_dir();
         let mut waiting = task_with_id("task:waiting");
@@ -3162,10 +3534,11 @@ mod tests {
         let mut muxing = task_with_id("task:muxing");
         muxing.status = TaskStatus::Muxing;
 
-        let state = test_state_with_tasks(
-            &data_dir,
-            vec![waiting, paused, failed, refresh, completed, remove, muxing],
-        );
+        let mut tasks = vec![waiting, paused, failed, refresh, completed, remove, muxing];
+        for (index, task) in tasks.iter_mut().enumerate() {
+            task.output_path = data_dir.join(format!("output-{index}.mp4"));
+        }
+        let state = test_state_with_tasks(&data_dir, tasks);
 
         let paused_task = state
             .update_task_status("task:waiting", TaskStatus::Paused)
@@ -3218,7 +3591,11 @@ mod tests {
         let mut audio = media_stream(MediaKind::Audio, "https://cdn.example/new-audio.m4s");
         audio.bandwidth = Some(192_000);
         let refreshed_task = state
-            .replace_task_media_urls("task:refresh", Some(&video), Some(&audio))
+            .replace_task_media_urls(
+                &state.task_snapshot("task:refresh").unwrap(),
+                Some(&video),
+                Some(&audio),
+            )
             .expect("refresh should replace media urls");
         assert_eq!(
             refreshed_task.media_selection.audio_bandwidth,
@@ -3413,9 +3790,12 @@ mod tests {
         let active_limiter = state.global_limiter();
 
         for limit in [4, 8, 2] {
-            let mut settings = state.settings().expect("settings should load");
-            settings.global_speed_limit_bytes_per_second = Some(limit);
-            state.update_settings(settings).expect("limit should save");
+            state
+                .edit_settings(|settings| {
+                    settings.global_speed_limit_bytes_per_second = Some(limit);
+                    Ok(())
+                })
+                .unwrap();
             active_limiter.acquire(limit).await;
         }
 
@@ -3429,13 +3809,21 @@ mod tests {
     async fn settings_update_wakes_a_waiting_worker_and_exposes_the_latest_snapshot() {
         let data_dir = temp_state_dir();
         let state = test_state_with_tasks(&data_dir, Vec::new());
-        let mut updated = state.settings().expect("settings should load");
-        updated.concurrent_tasks = 3;
-        updated.ffmpeg_path = Some("C:/tools/ffmpeg.exe".to_owned());
-
         state
-            .update_settings(updated)
-            .expect("settings update should succeed");
+            .edit_settings(|settings| {
+                settings.concurrent_tasks = 3;
+                Ok(())
+            })
+            .unwrap();
+        // A GUI edit made before the concurrency change sends only the field it edited.
+        state
+            .edit_settings(|settings| {
+                settings.apply_patch(serde_json::Map::from_iter([(
+                    "ffmpeg_path".into(),
+                    serde_json::json!("C:/tools/ffmpeg.exe"),
+                )]))
+            })
+            .unwrap();
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
             state.wait_for_queue_change(),
@@ -3446,6 +3834,36 @@ mod tests {
         let latest = state.settings().expect("latest settings should load");
         assert_eq!(latest.concurrent_tasks, 3);
         assert_eq!(latest.ffmpeg_path.as_deref(), Some("C:/tools/ffmpeg.exe"));
+        let persisted = super::load_settings(&state.settings_path).unwrap();
+        assert_eq!(persisted, latest);
+        let invalid = serde_json::Map::from_iter([("settings_schema_version".into(), 1.into())]);
+        assert!(
+            state
+                .edit_settings(|settings| settings.apply_patch(invalid))
+                .is_err()
+        );
+        assert_eq!(super::load_settings(&state.settings_path).unwrap(), latest);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked_file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&state.settings_path)
+                .unwrap();
+            assert!(
+                state
+                    .edit_settings(|settings| {
+                        settings.concurrent_tasks = 9;
+                        Ok(())
+                    })
+                    .is_err()
+            );
+            assert_eq!(super::load_settings(&state.settings_path).unwrap(), latest);
+            assert_eq!(state.settings().unwrap(), latest);
+            drop(locked_file);
+        }
+        drop(state);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -3591,31 +4009,38 @@ mod tests {
     }
 
     #[test]
-    fn watch_later_estimate_then_download_accepts_original_selection() {
-        let mut tree = uploader_tree();
-        tree.source.kind = SourceKind::WatchLater;
-        let placeholder = PartId("part:watch_later:170001".into());
-        tree.groups[0].items[0].id = ItemId("item:watch_later:170001".into());
-        tree.groups[0].items[0].parts[0].id = placeholder.clone();
-        let mut hydrated = video_tree();
-        for part in &mut hydrated.groups[0].items[0].parts {
-            part.streams = vec![
-                media_stream(MediaKind::Video, "https://cdn.example/video.m4s"),
-                media_stream(MediaKind::Audio, "https://cdn.example/audio.m4s"),
-            ];
+    fn list_estimate_then_download_respects_selected_scope() {
+        for (kind, expected_count) in [
+            (SourceKind::WatchLater, 1),
+            (SourceKind::Favorite, 1),
+            (SourceKind::Collection, 2),
+        ] {
+            let mut tree = uploader_tree();
+            tree.source.kind = kind;
+            let placeholder = PartId("part:watch_later:170001".into());
+            tree.groups[0].items[0].id = ItemId("item:watch_later:170001".into());
+            tree.groups[0].items[0].parts[0].id = placeholder.clone();
+            let mut hydrated = video_tree();
+            for part in &mut hydrated.groups[0].items[0].parts {
+                part.streams = vec![
+                    media_stream(MediaKind::Video, "https://cdn.example/video.m4s"),
+                    media_stream(MediaKind::Audio, "https://cdn.example/audio.m4s"),
+                ];
+            }
+            // Size estimation hydrates the cached source before the download request.
+            let hydrated_ids =
+                hydrate_placeholder_part(&mut tree, &placeholder, None, hydrated).unwrap();
+            let selected = normalize_selected_part_ids(&tree, &[placeholder]);
+            let tasks = bdl_core::planner::plan_selected_parts(
+                &tree,
+                &selected,
+                &bdl_core::planner::DownloadOptions::new(PathBuf::from("downloads")),
+            )
+            .expect("download after estimate must use the hydrated parts");
+            assert_eq!(selected, hydrated_ids);
+            assert_eq!(tasks.len(), expected_count);
+            assert_eq!(tasks[0].refresh_intent.as_ref().unwrap().cid, 62131);
         }
-        // Size estimation hydrates the cached source before the download request.
-        let hydrated_ids =
-            hydrate_placeholder_part(&mut tree, &placeholder, None, hydrated).unwrap();
-        let selected = normalize_selected_part_ids(&tree, &[placeholder]);
-        let tasks = bdl_core::planner::plan_selected_parts(
-            &tree,
-            &selected,
-            &bdl_core::planner::DownloadOptions::new(PathBuf::from("downloads")),
-        )
-        .expect("download after estimate must use the hydrated parts");
-        assert_eq!(selected, hydrated_ids);
-        assert_eq!(tasks.len(), 2);
     }
 
     #[test]
@@ -3926,14 +4351,16 @@ mod tests {
             .unwrap()
             .completed_at;
         let snapshot = state.queue_snapshot_with_completion().unwrap();
-        assert_eq!(snapshot[0].task.id, "done");
+        assert_eq!(snapshot[0].overview.id, "done");
         assert_eq!(snapshot[0].completed_at.as_ref(), Some(expected));
-        assert_eq!(snapshot[1].task.id, "active");
+        assert_eq!(snapshot[1].overview.id, "active");
         assert!(snapshot[1].completed_at.is_none());
         let serialized = serde_json::to_value(&snapshot[0]).unwrap();
         assert_eq!(serialized["id"], "done");
         assert_eq!(serialized["completed_at"], expected.as_str());
         assert!(serialized.get("task").is_none());
+        assert!(serialized["media_selection"].get("nfo_metadata").is_none());
+        assert!(serialized["media_selection"].get("workflow").is_none());
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4010,6 +4437,7 @@ mod tests {
             quality,
             codec,
             bandwidth: Some(bandwidth),
+            details: Default::default(),
             urls: vec![url.to_owned()],
             headers: vec![HeaderPair {
                 name: "Referer".to_owned(),
@@ -4087,7 +4515,7 @@ mod tests {
             parse_pacer: Default::default(),
             parse_control: Default::default(),
             resolver_client: Default::default(),
-            queue: Mutex::new(tasks),
+            queue: Mutex::new(tasks.into()),
             storage: Mutex::new(storage),
             preparations: Default::default(),
             settings: Mutex::new(AppSettings::default()),
@@ -4141,6 +4569,7 @@ mod tests {
     fn uploader_tree() -> NormalizedSourceTree {
         NormalizedSourceTree {
             source: SourceSummary {
+                cover_url: None,
                 id: SourceId("uploader:1001:videos".to_owned()),
                 kind: SourceKind::Uploader,
                 input: "https://space.bilibili.com/1001/video".to_owned(),
@@ -4150,16 +4579,21 @@ mod tests {
                 has_more: false,
             },
             groups: vec![NormalizedGroup {
+                section_count: None,
+                section_cover_url: None,
                 id: GroupId("group:uploader:1001:videos".to_owned()),
                 kind: "uploader_videos".to_owned(),
                 title: "fixture owner 的投稿".to_owned(),
                 items: vec![NormalizedItem {
+                    statistics: None,
+                    list_structure: None,
                     episode_number: None,
                     collection: None,
                     nfo_metadata: Default::default(),
                     id: ItemId("item:uploader:1001:BV1xx411c7mD".to_owned()),
                     title: "fixture upload".to_owned(),
                     owner_name: Some("fixture owner".to_owned()),
+                    owner_avatar_url: None,
                     owner_mid: Some(1001),
                     publish_date: Some("2025-12-31".to_owned()),
                     cover_url: Some("https://example.invalid/list-cover.jpg".to_owned()),
@@ -4189,6 +4623,7 @@ mod tests {
     fn episode_tree(kind: SourceKind, label: &str) -> NormalizedSourceTree {
         NormalizedSourceTree {
             source: SourceSummary {
+                cover_url: None,
                 id: SourceId(format!("{label}:123")),
                 kind,
                 input: format!("https://www.bilibili.com/{label}/play/ss123"),
@@ -4198,16 +4633,21 @@ mod tests {
                 has_more: false,
             },
             groups: vec![NormalizedGroup {
+                section_count: None,
+                section_cover_url: None,
                 id: GroupId(format!("group:{label}:123")),
                 kind: label.to_owned(),
                 title: "fixture source".to_owned(),
                 items: vec![NormalizedItem {
+                    statistics: None,
+                    list_structure: None,
                     episode_number: None,
                     collection: None,
                     nfo_metadata: Default::default(),
                     id: ItemId(format!("item:{label}:123:456")),
                     title: "fixture episode".to_owned(),
                     owner_name: None,
+                    owner_avatar_url: None,
                     owner_mid: None,
                     publish_date: None,
                     cover_url: None,
@@ -4231,6 +4671,7 @@ mod tests {
     fn next_uploader_tree() -> NormalizedSourceTree {
         NormalizedSourceTree {
             source: SourceSummary {
+                cover_url: None,
                 id: SourceId("uploader:1001:videos".to_owned()),
                 kind: SourceKind::Uploader,
                 input: "https://space.bilibili.com/1001/video".to_owned(),
@@ -4240,16 +4681,21 @@ mod tests {
                 has_more: true,
             },
             groups: vec![NormalizedGroup {
+                section_count: None,
+                section_cover_url: None,
                 id: GroupId("group:uploader:1001:videos".to_owned()),
                 kind: "uploader_videos".to_owned(),
                 title: "fixture owner 的投稿".to_owned(),
                 items: vec![NormalizedItem {
+                    statistics: None,
+                    list_structure: None,
                     episode_number: None,
                     collection: None,
                     nfo_metadata: Default::default(),
                     id: ItemId("item:uploader:1001:BV1yy411c7mD".to_owned()),
                     title: "fixture upload page 2".to_owned(),
                     owner_name: Some("fixture owner".to_owned()),
+                    owner_avatar_url: None,
                     owner_mid: Some(1001),
                     publish_date: None,
                     cover_url: None,
@@ -4279,6 +4725,7 @@ mod tests {
     fn video_tree() -> NormalizedSourceTree {
         NormalizedSourceTree {
             source: SourceSummary {
+                cover_url: None,
                 id: SourceId("video:BV1xx411c7mD".to_owned()),
                 kind: SourceKind::Video,
                 input: "BV1xx411c7mD".to_owned(),
@@ -4288,16 +4735,21 @@ mod tests {
                 has_more: false,
             },
             groups: vec![NormalizedGroup {
+                section_count: None,
+                section_cover_url: None,
                 id: GroupId("group:BV1xx411c7mD".to_owned()),
                 kind: "video".to_owned(),
                 title: "fixture upload".to_owned(),
                 items: vec![NormalizedItem {
+                    statistics: None,
+                    list_structure: None,
                     episode_number: None,
                     collection: None,
                     nfo_metadata: Default::default(),
                     id: ItemId("item:BV1xx411c7mD".to_owned()),
                     title: "fixture upload".to_owned(),
                     owner_name: None,
+                    owner_avatar_url: None,
                     owner_mid: None,
                     publish_date: None,
                     cover_url: None,

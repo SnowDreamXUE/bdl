@@ -7,12 +7,15 @@ import type { DownloadWorkflow, WorkflowAssetOutput } from '../../api/dto';
 import UiCheckbox from '../../ui/Checkbox.vue';
 import UiSelect from '../../ui/Select.vue';
 import UiInlineNotice from '../../ui/InlineNotice.vue';
+import WorkflowMediaFields from './WorkflowMediaFields.vue';
+import DisclosureCard from '../../ui/DisclosureCard.vue';
 import UiTabs from '../../ui/Tabs.vue';
 import { hasMp3Output, workflowError, workflowOutputs } from '../../utils/downloadWorkflow';
 import { isAndroidPlatform } from '../../platform/environment';
 
 const flow = defineModel<DownloadWorkflow>({ required: true });
-const { disabled = false } = defineProps<{ disabled?: boolean }>();
+const customMedia = defineModel<boolean>('customMedia', { default: false });
+const { disabled = false, compact = false } = defineProps<{ disabled?: boolean; compact?: boolean }>();
 const nfoOptions = computed({
   get: () => flow.value.nfo_options ?? createNfoOptions(),
   set: (value) => {
@@ -23,8 +26,8 @@ const android = isAndroidPlatform();
 const output = computed(() => workflowOutputs(flow.value));
 const tab = ref('conversion');
 const tabs = [
-  { label: '转换', value: 'conversion' },
-  { label: '封装', value: 'packaging' },
+  { label: '转换', value: 'conversion', icon: 'i-tabler-arrows-exchange' },
+  { label: '封装', value: 'packaging', icon: 'i-tabler-package' },
 ];
 const error = computed(() => workflowError(flow.value));
 const mp3Output = computed(() => hasMp3Output(flow.value));
@@ -48,13 +51,23 @@ const merge = computed({
     }
   },
 });
+// Audio needs a separate output while video is off. Toggling video back on
+// must not silently replace the original merged file with two raw tracks.
+let temporaryAudio: DownloadWorkflow['audio'] | undefined;
 const mediaEnabled = (kind: 'video' | 'audio') =>
   computed({
     get: () => flow.value[kind].enabled,
     set: (value: boolean) => {
-      flow.value[kind].enabled = value;
-      if (!flow.value.video.enabled) merge.value = false;
-      if (value && !flow.value.merge_media) flow.value[kind].save = true;
+      const current = flow.value;
+      current[kind].enabled = value;
+      if (current.merge_media && !current.video.enabled && current.audio.enabled && !current.audio.save) {
+        temporaryAudio = current.audio;
+        current.audio.save = true;
+      } else if (current.video.enabled && current.audio === temporaryAudio) {
+        if (current.audio.format === 'm4s' && !current.audio.retain_original) current.audio.save = false;
+        temporaryAudio = undefined;
+      }
+      if (value && !current.merge_media) current[kind].save = true;
     },
   });
 const video = mediaEnabled('video');
@@ -71,7 +84,11 @@ const assetEnabled = (key: 'cover' | 'subtitles' | 'danmaku') =>
     get: () => flow.value[key].enabled,
     set: (value: boolean) => {
       flow.value[key].enabled = value;
-      if (!value) flow.value[key].embed = false;
+      if (!value && flow.value[key].embed) {
+        const rule = flow.value[key];
+        rule.embed = false;
+        if (!rule.retain_original) rule.save = true;
+      }
     },
   });
 const cover = assetEnabled('cover');
@@ -113,9 +130,8 @@ const subtitleFormat = computed({
 
 <template>
   <div class="workflow-editor">
-    <section class="workflow-content-selection">
-      <h3 class="workflow-section-title">下载内容</h3>
-      <div class="grid grid-cols-3 gap-3">
+    <SettingsCard title="下载内容" icon="i-tabler-download" framed>
+      <div class="content-choices">
         <UiCheckbox v-model="video" label="下载视频" :disabled="disabled" />
         <UiCheckbox v-model="audio" label="下载音频" :disabled="disabled" />
         <UiCheckbox v-model="subtitles" label="下载字幕" :disabled="disabled" />
@@ -123,20 +139,11 @@ const subtitleFormat = computed({
         <UiCheckbox v-model="danmaku" label="下载弹幕" :disabled="disabled" />
         <UiCheckbox v-model="flow.nfo" label="生成 NFO" :disabled="disabled" />
       </div>
-    </section>
-
-    <UiSelect
-      v-if="video && merge"
-      v-model="format"
-      label="封装格式"
-      :options="[
-        { label: 'MP4', value: 'mp4' },
-        { label: 'MKV', value: 'mkv' },
-      ]"
-      :disabled="disabled"
-    />
-    <section class="workflow-output-options" aria-label="转换与封装">
-      <UiTabs v-model="tab" :tabs="tabs" />
+    </SettingsCard>
+    <WorkflowMediaFields v-model="flow" v-model:custom="customMedia" :disabled="disabled" />
+    <DisclosureCard title="转换与封装" icon="i-tabler-transform" :flat="!compact">
+      <SettingsCard class="workflow-output-options" aria-label="转换与封装" :framed="!compact">
+      <UiTabs v-model="tab" :tabs="tabs" embedded />
       <div class="workflow-tab-content">
         <template v-if="tab === 'conversion'">
           <SettingsCard v-if="video" title="视频">
@@ -223,6 +230,17 @@ const subtitleFormat = computed({
         <template v-else>
           <template v-if="video">
             <UiCheckbox v-model="merge" label="生成媒体成品" :disabled="disabled" />
+            <UiSelect
+              v-if="merge"
+              v-model="format"
+              class="packaging-format"
+              label="封装格式"
+              :options="[
+                { label: 'MP4', value: 'mp4' },
+                { label: 'MKV', value: 'mkv' },
+              ]"
+              :disabled="disabled"
+            />
 
             <UiCheckbox
               v-if="subtitles"
@@ -236,41 +254,57 @@ const subtitleFormat = computed({
               label="嵌入封面"
               :disabled="disabled || (android && !flow.cover.embed)"
             />
-            <p class="settings-note">视频嵌入字幕或封面时使用 MKV。</p>
+            <p v-if="!android && (subtitles || (cover && !mp3Output))" class="settings-note">视频嵌入字幕或封面时使用 MKV。</p>
             <UiInlineNotice v-if="android && ((cover && (!mp3Output || (merge && format === 'mkv'))) || subtitles)" tone="warning"
               >Android 仅支持在 MP3 中嵌入封面，视频附件请保存独立文件。</UiInlineNotice
             >
           </template>
           <p v-else class="settings-note">没有视频时，按转换设置保存独立文件。</p>
-          <div class="rounded-lg border border-(--color-border) p-3" aria-label="预设输出预览">
+          <div v-if="!compact" class="workflow-preview" aria-label="预设输出预览">
             <strong class="text-sm">最终输出</strong>
-            <p class="m-0 mt-2 text-sm text-(--color-muted)">{{ output.join('、') || '尚未选择输出内容' }}</p>
+            <p class="m-0 text-sm text-(--color-muted)">{{ output.join('、') || '尚未选择输出内容' }}</p>
           </div>
         </template>
       </div>
-    </section>
-    <UiInlineNotice v-if="error" tone="danger">{{ error }}</UiInlineNotice>
+      </SettingsCard>
+    </DisclosureCard>
+    <UiInlineNotice v-if="error && !compact" tone="danger">{{ error }}</UiInlineNotice>
   </div>
 </template>
 
 <style scoped>
-.workflow-content-selection {
+.content-choices {
   display: grid;
-  gap: 0.75rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-10) var(--space-6);
 }
 
-.workflow-section-title {
-  margin: 0;
-  font-size: var(--font-14);
-  font-weight: 500;
+@media (width < 23rem) {
+  .content-choices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .workflow-editor,
-.workflow-output-options,
 .workflow-tab-content {
   min-width: 0;
   display: grid;
   align-content: start;
   gap: var(--space-16);
+}
+
+.workflow-tab-content {
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--detail-edge);
+}
+
+.workflow-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-4) var(--space-12);
+  padding: var(--space-12);
+  background: var(--workspace-highlight);
+  border-radius: var(--radius-12);
 }
 </style>

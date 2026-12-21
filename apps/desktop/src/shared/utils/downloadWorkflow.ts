@@ -1,9 +1,11 @@
 import { createNfoOptions, normalizeNfoOptions, nfoOptionsError } from './nfo'
-import type { DownloadPreset, DownloadWorkflow, SettingsSnapshot, WorkflowAssetOutput } from '../api/dto'
+import type { DownloadPreset, DownloadWorkflow, SettingsSnapshot } from '../api/dto'
 
 export const cloneWorkflow = (value: DownloadWorkflow): DownloadWorkflow => {
   const result = JSON.parse(JSON.stringify(value)) as DownloadWorkflow
   result.nfo_options = normalizeNfoOptions(result.nfo_options)
+  result.media_preferences.video_codecs ??= []
+  result.media_preferences.audio_codecs ??= []
   return result
 }
 export const cloneDownloadPresets = (presets: DownloadPreset[]): DownloadPreset[] => presets.map((preset) => ({ ...preset, workflow: cloneWorkflow(preset.workflow) }))
@@ -14,37 +16,28 @@ export const createWorkflow = (): DownloadWorkflow => ({
   subtitles: { enabled: false, save: true, embed: false, format: 'srt', retain_original: false },
   danmaku: { enabled: false, save: true, embed: false, format: 'xml', retain_original: false },
   nfo: false, nfo_options: createNfoOptions(), merge_media: true, container: 'mp4', quality: 'best', audio_quality: 'best', codec: 'auto',
-  media_preferences: { video: [], audio: [] }, missing_quality_policy: 'lower',
+  media_preferences: { video: [], audio: [], video_codecs: [], audio_codecs: [] }, missing_quality_policy: 'lower',
 })
 
-export const legacyBuiltinDownloadPresets = (): DownloadPreset[] => {
-  const base = createWorkflow()
-  const assets = createWorkflow()
-  assets.video.enabled = false
-  assets.audio.enabled = false
-  assets.merge_media = false
-  const audio = cloneWorkflow(assets)
-  audio.audio = { enabled: true, save: true, format: 'mp3', retain_original: false }
-  const subtitles = cloneWorkflow(assets)
-  subtitles.subtitles.enabled = true
-  const danmaku = cloneWorkflow(assets)
-  danmaku.danmaku.enabled = true
-  danmaku.danmaku.format = 'html'
-  const cover = cloneWorkflow(assets)
-  cover.cover.enabled = true
-  const archive = cloneWorkflow(base)
-  archive.container = 'mkv'
-  archive.cover.enabled = archive.cover.embed = true
-  archive.subtitles.enabled = archive.subtitles.embed = true
-  archive.danmaku.enabled = archive.nfo = true
-  return [
-    { id: 'video', name: '音频+视频', workflow: base },
-    { id: 'audio', name: '仅音频（MP3）', workflow: audio },
-    { id: 'subtitles', name: '仅字幕（SRT）', workflow: subtitles },
-    { id: 'danmaku', name: '仅弹幕（HTML）', workflow: danmaku },
-    { id: 'cover', name: '仅封面', workflow: cover },
-    { id: 'archive', name: '完整归档（MKV）', workflow: archive },
-  ]
+export function globalMedia(saved: SettingsSnapshot) {
+  return {
+    quality: saved.quality,
+    audio_quality: saved.audio_quality,
+    codec: saved.codec,
+    media_preferences: JSON.parse(JSON.stringify(saved.media_preferences)) as SettingsSnapshot['media_preferences'],
+    missing_quality_policy: saved.missing_quality_policy,
+  }
+}
+
+// An empty id means the draft has no saved source. Resolve media before editing or queueing.
+export function downloadDraft(saved: SettingsSnapshot, preset?: DownloadPreset): DownloadPreset {
+  const workflow = preset ? cloneWorkflow(preset.workflow) : createWorkflow()
+  if (!preset?.custom_media) Object.assign(workflow, globalMedia(saved))
+  return { id: preset?.id ?? '', name: preset?.name ?? '', workflow, custom_media: Boolean(preset?.custom_media) }
+}
+
+export function defaultDownloadDraft(saved: SettingsSnapshot) {
+  return downloadDraft(saved, saved.download_presets.find(p => p.id === saved.selected_download_preset))
 }
 
 export const builtinDownloadPresets = (): DownloadPreset[] => {
@@ -56,40 +49,6 @@ export const builtinDownloadPresets = (): DownloadPreset[] => {
   mkv.subtitles.enabled = mkv.subtitles.embed = true
   mkv.subtitles.save = false
   return [{ id: 'video', name: '快速下载', workflow: base }, { id: 'all', name: '下载全部资源', workflow: all }, { id: 'mkv', name: '封装 MKV（视频+字幕）', workflow: mkv }]
-}
-
-export const legacyWorkflow = (settings: SettingsSnapshot): DownloadWorkflow => {
-  const flow = createWorkflow()
-  flow.video.enabled = settings.media_mode !== 'audio_only'
-  flow.audio.enabled = settings.media_mode !== 'video_only'
-  flow.audio.save = !flow.video.enabled
-  flow.video.retain_original = flow.audio.retain_original = settings.retain_raw_streams
-  flow.audio.format = settings.audio_output_format
-  flow.merge_media = flow.video.enabled
-  flow.container = settings.output_extension
-  const selected = settings.archive_mode === 'complete_archive'
-    ? { cover: true, subtitles: true, danmaku: true, nfo: true }
-    : settings.archive_mode === 'custom' ? settings.archive_assets : { cover: false, subtitles: false, danmaku: false, nfo: false }
-  const asset = (save: boolean, embed: boolean, format: WorkflowAssetOutput['format']): WorkflowAssetOutput => ({ enabled: save || embed, save: !(save || embed) || save, embed, format, retain_original: false })
-  flow.cover = asset(selected.cover, flow.video.enabled && settings.embed_cover, 'original')
-  flow.subtitles = asset(selected.subtitles, flow.video.enabled && settings.embed_subtitles, settings.subtitle_format)
-  flow.danmaku = asset(selected.danmaku, false, settings.danmaku_format)
-  flow.nfo = selected.nfo
-  flow.quality = settings.quality
-  flow.audio_quality = settings.audio_quality
-  flow.codec = settings.codec
-  flow.media_preferences = JSON.parse(JSON.stringify(settings.media_preferences)) as DownloadWorkflow['media_preferences']
-  flow.missing_quality_policy = settings.missing_quality_policy
-  return flow
-}
-
-export const migrateDownloadPresets = (settings: SettingsSnapshot): Pick<SettingsSnapshot, 'download_presets' | 'selected_download_preset'> => {
-  if (settings.download_presets?.length) return { download_presets: cloneDownloadPresets(settings.download_presets).map((p) => p.id === 'migrated' && p.name === '原下载配置' ? { ...p, name: '历史配置' } : p), selected_download_preset: settings.selected_download_preset || settings.download_presets[0].id }
-  const presets = builtinDownloadPresets()
-  const legacy = legacyWorkflow(settings)
-  const matching = presets.find((preset) => JSON.stringify({ ...preset.workflow, quality: legacy.quality, audio_quality: legacy.audio_quality, codec: legacy.codec, media_preferences: legacy.media_preferences, missing_quality_policy: legacy.missing_quality_policy }) === JSON.stringify(legacy))
-  if (!matching) presets.push({ id: 'migrated', name: '历史配置', workflow: legacy })
-  return { download_presets: presets, selected_download_preset: matching?.id ?? 'migrated' }
 }
 
 export const hasMp3Output = (flow: DownloadWorkflow): boolean => flow.audio.enabled && flow.audio.save && flow.audio.format === 'mp3'
@@ -109,8 +68,16 @@ export const workflowError = (flow: DownloadWorkflow): string | null => {
   return null
 }
 
+export function downloadWorkflowError(flow: DownloadWorkflow, android: boolean): string | null {
+  if (android && (flow.subtitles.enabled && flow.subtitles.embed ||
+      flow.cover.enabled && flow.cover.embed && (!hasMp3Output(flow) || (flow.video.enabled && flow.merge_media && flow.container === 'mkv')))) {
+    return 'Android 仅支持在 MP3 中嵌入封面，视频附件请保存独立文件';
+  }
+  return workflowError(flow)
+}
+
 export const downloadPresetsError = (presets: DownloadPreset[], selected: string): string | null => {
-  if (!presets.length || presets.length > 32) return '下载预设需保留 1～32 个'
+  if (presets.length > 32) return '最多保存 32 个下载预设'
   const names = new Set<string>()
   const ids = new Set<string>()
   for (const preset of presets) {
@@ -120,7 +87,7 @@ export const downloadPresetsError = (presets: DownloadPreset[], selected: string
     const error = workflowError(preset.workflow)
     if (error) return `${preset.name}：${error}`
   }
-  return ids.has(selected) ? null : '请选择默认下载预设'
+  return !selected || ids.has(selected) ? null : '请选择默认下载预设'
 }
 
 export const workflowOutputs = (flow: DownloadWorkflow): string[] => {

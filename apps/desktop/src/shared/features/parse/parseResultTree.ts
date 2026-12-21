@@ -28,6 +28,8 @@ export const sourceKindLabels: Record<SourceKind, string> = {
   unknown: '未知',
 }
 
+export const resultCountLabel = (count: number) => `共 ${count} 个视频`
+
 export const selectsWholePosts = (kind: SourceKind) =>
   kind === 'uploader' || kind === 'watch_later' || kind === 'favorite' || kind === 'collection' || kind === 'series'
 
@@ -59,7 +61,7 @@ const itemNode = (
     const part = item.parts[0]
     return [{
       id: item.id,
-      label: item.title || part.title,
+      label: (sourceKind === 'collection' && item.collection?.episode?.title) || item.title || part.title,
       meta: item.owner_name ?? '',
       partIds: [part.id],
       leafPartId: part.id,

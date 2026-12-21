@@ -40,7 +40,14 @@ async fn media_muxer_uses_configured_ffmpeg_path() {
     assert!(args.contains("audio.m4s"));
     assert!(args.contains("-c"));
     assert!(args.contains("copy"));
-    assert!(args.contains("output.mp4"));
+    assert!(args.contains(".mp4"));
+    assert_eq!(
+        tokio::fs::read_to_string(&request.output_path)
+            .await
+            .unwrap()
+            .trim(),
+        "encoded"
+    );
 }
 
 #[tokio::test]
@@ -96,7 +103,14 @@ async fn media_muxer_supports_video_only_output() {
     let args = tokio::fs::read_to_string(record_path).await.unwrap();
     assert!(args.contains("video.m4s"));
     assert!(!args.contains("audio.m4s"));
-    assert!(args.contains("output.mp4"));
+    assert!(args.contains(".mp4"));
+    assert_eq!(
+        tokio::fs::read_to_string(&request.output_path)
+            .await
+            .unwrap()
+            .trim(),
+        "encoded"
+    );
 }
 
 #[tokio::test]
@@ -115,7 +129,14 @@ async fn media_muxer_supports_audio_only_output() {
     let args = tokio::fs::read_to_string(record_path).await.unwrap();
     assert!(!args.contains("video.m4s"));
     assert!(args.contains("audio.m4s"));
-    assert!(args.contains("output.mp4"));
+    assert!(args.contains(".mp4"));
+    assert_eq!(
+        tokio::fs::read_to_string(&request.output_path)
+            .await
+            .unwrap()
+            .trim(),
+        "encoded"
+    );
 }
 
 #[tokio::test]
@@ -331,11 +352,18 @@ async fn media_muxer_returns_exit_code_and_stderr_when_ffmpeg_fails() {
     let record_path = dir.join("args.txt");
     let ffmpeg = fake_ffmpeg(&dir, &record_path, 7, "mux failed").await;
     let request = mux_request(dir);
+    tokio::fs::write(&request.output_path, b"original")
+        .await
+        .unwrap();
 
     let error = MediaMuxer::with_ffmpeg_path(ffmpeg)
         .mux(&request)
         .await
         .expect_err("fake ffmpeg should fail");
+    assert_eq!(
+        tokio::fs::read(&request.output_path).await.unwrap(),
+        b"original"
+    );
 
     assert!(matches!(
         error,
@@ -498,6 +526,102 @@ async fn media_muxer_real_mkv_json_subtitle_and_cover() {
     );
 }
 
+#[tokio::test]
+#[ignore = "requires FFmpeg with libx264 and ffprobe"]
+async fn real_flac_in_mp4_mux_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = mux_request(dir.path().to_owned());
+    run_media_tool(
+        "ffmpeg",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x90:d=1",
+            "-c:v",
+            "libx264",
+            "-movflags",
+            "frag_keyframe+empty_moov",
+            "-f",
+            "mp4",
+        ],
+        request.video_path.as_deref().unwrap(),
+    );
+    run_media_tool(
+        "ffmpeg",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "flac",
+            "-strict",
+            "experimental",
+            "-movflags",
+            "frag_keyframe+empty_moov",
+            "-f",
+            "mp4",
+        ],
+        request.audio_path.as_deref().unwrap(),
+    );
+
+    MediaMuxer::new(MediaMuxerConfig::default())
+        .unwrap()
+        .mux(&request)
+        .await
+        .unwrap();
+
+    let metadata = tokio::fs::metadata(&request.output_path).await.unwrap();
+    assert!(metadata.len() > 0);
+    let probe = run_media_tool(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-count_frames",
+            "-show_entries",
+            "stream=codec_type,codec_name,nb_read_frames",
+            "-of",
+            "json",
+        ],
+        &request.output_path,
+    );
+    let data: serde_json::Value = serde_json::from_slice(&probe).unwrap();
+    let streams = data["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 2, "{data}");
+    for (kind, codec) in [("video", "h264"), ("audio", "flac")] {
+        let stream = streams
+            .iter()
+            .find(|stream| stream["codec_type"] == kind)
+            .unwrap_or_else(|| panic!("Missing {kind} stream: {data}"));
+        assert_eq!(stream["codec_name"], codec, "{data}");
+        assert!(
+            stream["nb_read_frames"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|frames| frames > 0),
+            "No decoded {kind} frames: {data}"
+        );
+    }
+}
+
+fn run_media_tool(program: &str, args: &[&str], path: &Path) -> Vec<u8> {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command.args(args).arg(path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{program} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
 fn mux_request(dir: PathBuf) -> MuxRequest {
     MuxRequest {
         video_path: Some(dir.join("video.m4s")),
@@ -523,7 +647,7 @@ async fn fake_ffmpeg(dir: &Path, record_path: &Path, exit_code: i32, stderr: &st
         format!("echo {stderr} 1>&2\r\n")
     };
     let script = format!(
-        "@echo off\r\necho %* > \"{}\"\r\necho ffmpeg version bdl-test\r\n{}exit /B {exit_code}\r\n",
+        "@echo off\r\necho %* > \"{}\"\r\necho ffmpeg version bdl-test\r\nif not \"%~1\"==\"-version\" for %%F in (%*) do set \"last=%%~F\"\r\nif defined last echo encoded>\"%last%\"\r\n{}exit /B {exit_code}\r\n",
         record_path.display(),
         stderr_line
     );
@@ -546,7 +670,7 @@ async fn fake_ffmpeg(dir: &Path, record_path: &Path, exit_code: i32, stderr: &st
 
     let path = dir.join("ffmpeg");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nprintf '%s\\n' 'ffmpeg version bdl-test'\nprintf '%s\\n' '{}' >&2\nexit {exit_code}\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nprintf '%s\\n' 'ffmpeg version bdl-test'\nif [ \"$1\" != '-version' ]; then for last do :; done; printf 'encoded' > \"$last\"; fi\nprintf '%s\\n' '{}' >&2\nexit {exit_code}\n",
         record_path.display(),
         stderr
     );

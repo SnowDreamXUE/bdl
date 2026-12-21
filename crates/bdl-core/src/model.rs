@@ -19,16 +19,22 @@ pub enum SourceKind {
 
 impl SourceKind {
     pub fn queues_whole_posts(self) -> bool {
-        matches!(self, Self::Uploader | Self::WatchLater)
+        matches!(self, Self::Uploader)
+    }
+
+    pub fn selects_list_episode(self) -> bool {
+        matches!(self, Self::Favorite | Self::WatchLater)
     }
 
     pub fn prepares_list_parts(self) -> bool {
-        matches!(self, Self::Favorite | Self::Collection | Self::Series)
+        matches!(self, Self::Collection | Self::Series)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
     pub id: SourceId,
     pub kind: SourceKind,
     pub input: String,
@@ -46,6 +52,10 @@ pub struct NormalizedSourceTree {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_cover_url: Option<String>,
     pub id: GroupId,
     pub kind: String,
     pub title: String,
@@ -63,7 +73,26 @@ pub struct PageState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionEpisodeInfo {
+    pub title: Option<String>,
+    pub play_count: Option<u64>,
+    pub danmaku_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoCollection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section_cover_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section_episode_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<CollectionEpisodeInfo>,
+    #[serde(default)]
+    pub episode_count: Option<usize>,
+    #[serde(default)]
+    pub section_count: Option<usize>,
     pub season_id: u64,
     pub title: String,
     pub section: Option<String>,
@@ -80,9 +109,27 @@ impl VideoCollection {
                 if existing.section.is_none() {
                     existing.section.clone_from(&details.section);
                 }
+                if details.cover_url.is_some() {
+                    existing.cover_url.clone_from(&details.cover_url);
+                }
+                if existing.section == details.section {
+                    if details.section_cover_url.is_some() {
+                        existing
+                            .section_cover_url
+                            .clone_from(&details.section_cover_url);
+                    }
+                    existing.section_episode_count = details
+                        .section_episode_count
+                        .or(existing.section_episode_count);
+                }
                 if existing.title.is_empty() {
                     existing.title.clone_from(&details.title);
                 }
+                if details.episode.is_some() {
+                    existing.episode.clone_from(&details.episode);
+                }
+                existing.episode_count = details.episode_count.or(existing.episode_count);
+                existing.section_count = details.section_count.or(existing.section_count);
                 existing.index = existing.index.or(details.index);
             }
         } else {
@@ -92,7 +139,25 @@ impl VideoCollection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum VideoListStructure {
+    Collection,
+    MultiPart { count: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoStatistics {
+    pub view: Option<i64>,
+    pub danmaku: Option<i64>,
+    pub favorite: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statistics: Option<VideoStatistics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_structure: Option<VideoListStructure>,
     /// Number supplied by the episode API, which may differ from its offset in the loaded page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode_number: Option<usize>,
@@ -103,6 +168,8 @@ pub struct NormalizedItem {
     pub id: ItemId,
     pub title: String,
     pub owner_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_avatar_url: Option<String>,
     #[serde(default)]
     pub owner_mid: Option<u64>,
     #[serde(default)]
@@ -110,6 +177,12 @@ pub struct NormalizedItem {
     pub cover_url: Option<String>,
     pub duration_seconds: Option<u64>,
     pub parts: Vec<NormalizedPart>,
+}
+
+impl NormalizedItem {
+    pub fn is_grouped_video(&self) -> bool {
+        self.collection.is_some() || self.list_structure.is_some() || self.parts.len() > 1
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +198,14 @@ pub struct NormalizedPart {
     pub assets: Vec<DerivedAsset>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamDetails {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub frame_rate: Option<String>,
+    pub size: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaStream {
     pub id: String,
@@ -132,6 +213,8 @@ pub struct MediaStream {
     pub quality: StreamQuality,
     pub codec: StreamCodec,
     pub bandwidth: Option<u64>,
+    #[serde(default)]
+    pub details: StreamDetails,
     pub urls: Vec<String>,
     pub headers: Vec<HeaderPair>,
     pub acquired_at: DateTime<Utc>,

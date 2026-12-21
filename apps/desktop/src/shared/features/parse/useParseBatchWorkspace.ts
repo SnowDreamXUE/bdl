@@ -1,17 +1,15 @@
-import { ref } from 'vue';
 import { computed } from 'vue';
 import { useParseStore } from '../../stores/parse';
-import { allBatchEntriesSelected, filterParseBatchEntries } from '../../stores/parseBatch';
+import { allBatchEntriesSelected } from '../../stores/parseBatch';
 
 export function useParseBatchWorkspace() {
   const parse = useParseStore();
 
-  const query = ref('');
-  const entries = computed(() => filterParseBatchEntries(parse.batchEntries, query.value));
+  const entries = computed(() => parse.batchEntries);
   const selectedSet = computed(() => new Set(parse.selectedBatchEntryIds));
   const selectedCount = computed(() => parse.selectedBatchEntryIds.length);
   const allSelected = computed(() => allBatchEntriesSelected(parse.batchEntries, parse.selectedBatchEntryIds));
-  const loading = computed(() => parse.sourceOrder.some((sourceId) => parse.loadingBySource[sourceId]));
+  const loading = computed(() => !!parse.loadingBySource.__create__ || parse.sourceOrder.some((sourceId) => parse.loadingBySource[sourceId]));
   const toggleAll = () => {
     if (allSelected.value) {
       parse.clearBatchSelection();
@@ -29,7 +27,6 @@ export function useParseBatchWorkspace() {
   };
   return {
     parse,
-    query,
     entries,
     selectedSet,
     selectedCount,

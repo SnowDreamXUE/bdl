@@ -5,18 +5,16 @@ import type { DocumentTreeDirectory, EnvironmentHealthSnapshot, SettingsSnapshot
 import {
   environmentCreateDownloadDirectory,
   environmentHealth,
-  maintenanceCleanupCache,
-  maintenanceCleanupTemp,
   mobilePickExportDirectory,
   settingsGet,
   settingsUpdate,
 } from '../api/tauri'
-import { audioQualityOptions, concurrentTaskOptions, videoQualityOptions } from '../features/settings/settingsCatalog'
+import { audioQualityOptions, concurrentTaskOptions, retryCountOptions, videoQualityLevels, videoQualityOptions } from '../features/settings/settingsCatalog'
 import { useUiStore } from './ui'
 import type { InlineNotice, NoticeTone } from './feedback'
 import { NOTICE_CLEAR_DELAY } from './feedback'
-import { fillMissingDefaults } from '../utils/settingsDefaults'
-import { builtinDownloadPresets, cloneDownloadPresets, migrateDownloadPresets, downloadPresetsError } from '../utils/downloadWorkflow'
+import { changedSettings, fillMissingDefaults } from '../utils/settingsDefaults'
+import { builtinDownloadPresets, cloneDownloadPresets, downloadPresetsError } from '../utils/downloadWorkflow'
 
 export const defaultNamingTemplate = '{group}/{parent}/{title}'
 const flatNamingTemplate = '{title}'
@@ -66,13 +64,15 @@ export const namingVariables = [
 ]
 
 const defaultSettings = (): SettingsSnapshot => ({
-  settings_schema_version: 4,
+  settings_schema_version: 5,
   naming_template_version: 2,
   clipboard_monitor_enabled: false,
   usage_notice_acknowledged: false,
   auto_check_updates: false,
   theme_preference: 'system',
-  parse_rules: { interval_seconds: 1 },
+  tray_enabled: false,
+  close_to_tray: false,
+  parse_rules: { auto_parse: false, interval_seconds: 2 },
   download_dir: null,
   document_tree_output: null,
   naming_template: defaultNamingTemplate,
@@ -106,7 +106,7 @@ const defaultSettings = (): SettingsSnapshot => ({
   log_level: 'info',
   data_dir: null,
   concurrent_tasks: 1,
-  task_start_interval_seconds: 1,
+  task_start_interval_seconds: 3,
   retry_count: 3,
   segment_count: 4,
   global_speed_limit_bytes_per_second: null,
@@ -127,7 +127,7 @@ const codecPreferences = new Set<SettingsSnapshot['codec']>(['auto', 'avc', 'hev
 const missingQualityPolicies = new Set<SettingsSnapshot['missing_quality_policy']>(['lower', 'skip', 'ask'])
 const logLevels = new Set<SettingsSnapshot['log_level']>(['debug', 'info', 'warning', 'error'])
 const concurrentTaskCounts = new Set(concurrentTaskOptions.map(option => Number(option.value)))
-const retryCounts = new Set([0, 1, 3, 5])
+const retryCounts = new Set(retryCountOptions.map(option => Number(option.value)))
 const segmentCounts = new Set([1, 2, 4, 8])
 // Previously saved templates can still contain the older field names.
 const namingVariableNames = new Set([...namingVariables.map((v) => v.name), 'ext',
@@ -154,7 +154,7 @@ interface EnvironmentCheckOverrides {
   ffmpegPath?: string | null
 }
 
-type AppPreferences = Pick<SettingsSnapshot, 'clipboard_monitor_enabled' | 'usage_notice_acknowledged' | 'auto_check_updates' | 'theme_preference' | 'selected_download_preset' | 'download_presets' | 'naming_template' | 'naming_template_version' | 'duplicate_naming_strategy' | 'download_dir' | 'document_tree_output'>
+type AppPreferences = Pick<SettingsSnapshot, 'clipboard_monitor_enabled' | 'usage_notice_acknowledged' | 'auto_check_updates' | 'theme_preference' | 'tray_enabled' | 'close_to_tray' | 'selected_download_preset' | 'download_presets' | 'naming_template' | 'naming_template_version' | 'duplicate_naming_strategy' | 'download_dir' | 'document_tree_output'>
 type DownloadPreferences = Pick<SettingsSnapshot, 'media_mode' | 'audio_output_format' | 'subtitle_format' | 'danmaku_format' | 'archive_mode' | 'archive_assets' | 'embed_cover' | 'embed_subtitles' | 'output_extension' | 'retain_raw_streams'>
 const settingsWrites = new WeakMap<object, Promise<unknown>>()
 const enqueueSettingsWrite = <T>(store: object, write: () => Promise<T>): Promise<T> => {
@@ -235,6 +235,11 @@ export const useSettingsStore = defineStore('settings', {
       return this.checkEnvironment()
     },
     setNotice(message: string, tone: NoticeTone = 'info') {
+      if (tone === 'success' || tone === 'info') {
+        this.clearNotice()
+        useUiStore().pushToast(message, tone)
+        return
+      }
       this.notice = { message, tone }
       if (this.noticeTimer !== null && typeof window !== 'undefined') {
         window.clearTimeout(this.noticeTimer)
@@ -274,9 +279,8 @@ export const useSettingsStore = defineStore('settings', {
           return false
         }
         try {
-          const updated = normalizeSettings(await settingsUpdate({ ...cloneSettings(this.saved), ...patch }))
-          this.saved = cloneSettings(updated)
-          Object.assign(this.draft, patch)
+          await this.writeSettings(patch)
+          for (const key of Object.keys(patch)) Object.assign(this.draft, { [key]: Reflect.get(this.saved, key) })
           return true
         } catch (error) {
           useUiStore().pushToast(`设置保存失败：${errorMessage(error)}`, 'warning')
@@ -287,19 +291,19 @@ export const useSettingsStore = defineStore('settings', {
     save() {
       return enqueueSettingsWrite(this, () => this.saveDraft())
     },
-    persistDownloadPreset(preset: DownloadPreset, creating: boolean, applyOnSave: boolean): Promise<boolean> {
+    persistDownloadPreset(preset: DownloadPreset, creating: boolean): Promise<boolean> {
       return enqueueSettingsWrite(this, async () => {
         await this.ensureLoaded()
         if (!this.loaded) return false
         if (!creating && !this.saved.download_presets.some((item) => item.id === preset.id)) return false
         const items = creating ? [...this.saved.download_presets, preset] : this.saved.download_presets.map((item) => item.id === preset.id ? preset : item)
-        const selected = applyOnSave ? preset.id : this.saved.selected_download_preset
-        if (downloadPresetsError(items, selected)) return false
+        if (downloadPresetsError(items, this.saved.selected_download_preset)) return false
         try {
-          const updated = normalizeSettings(await settingsUpdate({ ...cloneSettings(this.saved), download_presets: items, selected_download_preset: selected }))
-          this.saved = cloneSettings(updated)
-          this.draft.download_presets = cloneDownloadPresets(creating ? [...this.draft.download_presets, preset] : this.draft.download_presets.map((item) => item.id === preset.id ? preset : item))
-          if (applyOnSave) this.draft.selected_download_preset = preset.id
+          await this.writeSettings({ download_presets: cloneDownloadPresets(items) })
+          const persisted = this.saved.download_presets.find(item => item.id === preset.id)!
+          this.draft.download_presets = cloneDownloadPresets(creating
+            ? [...this.draft.download_presets, persisted]
+            : this.draft.download_presets.map(item => item.id === persisted.id ? persisted : item))
           return true
         } catch (error) {
           useUiStore().pushToast(`预设保存失败：${errorMessage(error)}`, 'warning')
@@ -310,12 +314,11 @@ export const useSettingsStore = defineStore('settings', {
     deleteDownloadPreset(id: string): Promise<boolean> {
       return enqueueSettingsWrite(this, async () => {
         await this.ensureLoaded()
-        if (!this.loaded || this.saved.download_presets.length <= 1 || !this.saved.download_presets.some((item) => item.id === id)) return false
+        if (!this.loaded || !this.saved.download_presets.some((item) => item.id === id)) return false
         const items = this.saved.download_presets.filter((item) => item.id !== id)
-        const selected = this.saved.selected_download_preset === id ? items[0].id : this.saved.selected_download_preset
+        const selected = this.saved.selected_download_preset === id ? items[0]?.id ?? '' : this.saved.selected_download_preset
         try {
-          const updated = normalizeSettings(await settingsUpdate({ ...cloneSettings(this.saved), download_presets: items, selected_download_preset: selected }))
-          this.saved = cloneSettings(updated)
+          await this.writeSettings({ download_presets: cloneDownloadPresets(items), ...(this.saved.selected_download_preset === id ? { selected_download_preset: selected } : {}) })
           this.draft.download_presets = this.draft.download_presets.filter((item) => item.id !== id)
           if (this.draft.selected_download_preset === id) this.draft.selected_download_preset = selected
           return true
@@ -339,8 +342,7 @@ export const useSettingsStore = defineStore('settings', {
           (previous?.template_version ?? 2) === snapshot.naming_template_version
         const selection = { naming_template: preset.template, naming_template_version: preset.template_version ?? 2 }
         try {
-          const updated = normalizeSettings(await settingsUpdate({ ...cloneSettings(this.saved), naming_presets: items, ...(wasSelected(this.saved) ? selection : {}) }))
-          this.saved = cloneSettings(updated)
+          await this.writeSettings({ naming_presets: items, ...(wasSelected(this.saved) ? selection : {}) })
           this.draft.naming_presets = creating ? [...this.draft.naming_presets, { ...preset }] : this.draft.naming_presets.map((item) => item.id === preset.id ? { ...preset } : item)
           if (wasSelected(this.draft)) Object.assign(this.draft, selection)
           return true
@@ -355,8 +357,7 @@ export const useSettingsStore = defineStore('settings', {
         await this.ensureLoaded()
         if (!this.loaded || !this.saved.naming_presets.some((item) => item.id === id)) return false
         try {
-          const updated = normalizeSettings(await settingsUpdate({ ...cloneSettings(this.saved), naming_presets: this.saved.naming_presets.filter((item) => item.id !== id) }))
-          this.saved = cloneSettings(updated)
+          await this.writeSettings({ naming_presets: this.saved.naming_presets.filter((item) => item.id !== id) })
           this.draft.naming_presets = this.draft.naming_presets.filter((item) => item.id !== id)
           return true
         } catch (error) {
@@ -378,7 +379,11 @@ export const useSettingsStore = defineStore('settings', {
       this.saving = true
       this.error = null
       try {
-        this.apply(await settingsUpdate(normalizeSettings(this.draft)))
+        const submitted = cloneSettings(this.draft)
+        const response = await settingsUpdate(changedSettings(this.saved, submitted))
+        const pending = changedSettings(submitted, this.draft)
+        this.apply(response)
+        this.draft = fillMissingDefaults(this.saved, pending)
         this.setNotice('设置已保存', 'success')
         await this.checkEnvironment()
       } catch (error) {
@@ -412,7 +417,9 @@ export const useSettingsStore = defineStore('settings', {
     async chooseDocumentTreeOutput(): Promise<boolean> {
       const ui = useUiStore()
       try {
-        this.draft.document_tree_output = await mobilePickExportDirectory()
+        const directory = await mobilePickExportDirectory()
+        if (!directory) return false
+        this.draft.document_tree_output = directory
         return true
       } catch (error) {
         this.error = errorMessage(error)
@@ -428,11 +435,7 @@ export const useSettingsStore = defineStore('settings', {
       const previousSaved = this.saved.document_tree_output
       const draftFollowedSaved = JSON.stringify(this.draft.document_tree_output) === JSON.stringify(previousSaved)
       try {
-        const updated = normalizeSettings(await settingsUpdate({
-          ...cloneSettings(this.saved),
-          document_tree_output: { ...directory },
-        }))
-        this.saved = cloneSettings(updated)
+        const updated = await this.writeSettings({ document_tree_output: { ...directory } })
         if (draftFollowedSaved) {
           this.draft.document_tree_output = updated.document_tree_output
             ? { ...updated.document_tree_output }
@@ -486,15 +489,6 @@ export const useSettingsStore = defineStore('settings', {
       } catch (error) {
         this.error = errorMessage(error)
         ui.pushToast(this.error, 'danger')
-      }
-    },
-    async cleanupCache() {
-      const ui = useUiStore()
-      try {
-        const result = await maintenanceCleanupCache()
-        this.setNotice(`已清理缓存 ${result.removed_files} 个文件`, 'success')
-      } catch (error) {
-        ui.pushToast(errorMessage(error), 'danger')
       }
     },
     async checkEnvironment(overrides: EnvironmentCheckOverrides = {}): Promise<EnvironmentHealthSnapshot | null> {
@@ -559,15 +553,11 @@ export const useSettingsStore = defineStore('settings', {
         }
       }
     },
-    async cleanupTemp(token: string) {
-      const result = await maintenanceCleanupTemp(token)
-      this.setNotice(`已清理临时文件 ${result.removed_files} 个`, 'success')
-    },
     resetDraft() {
       this.draft = cloneSettings(this.saved)
     },
     restoreDefaults() {
-      this.draft = normalizeSettings(defaultSettings())
+      this.draft = defaultSettings()
     },
     setDownloadDir(value: string) {
       const trimmed = value.trim()
@@ -704,6 +694,16 @@ export const useSettingsStore = defineStore('settings', {
       this.draft.embed_subtitles = value
       if (value) this.draft.output_extension = 'mkv'
     },
+    async writeSettings(fields: Partial<SettingsSnapshot>) {
+      const updated = await settingsUpdate(fields)
+      // The caller applies its own edit to the draft (including unsaved preset changes).
+      // Rebase every other field so an external write cannot later look like a local edit.
+      const draftEdits = changedSettings(this.saved, this.draft)
+      for (const key of Object.keys(fields)) draftEdits[key] = Reflect.get(this.draft, key)
+      this.saved = cloneSettings(normalizeSettings(updated))
+      this.draft = fillMissingDefaults(this.saved, draftEdits)
+      return this.saved
+    },
     apply(settings: SettingsSnapshot) {
       const normalized = normalizeSettings(settings)
       this.saved = cloneSettings(normalized)
@@ -717,73 +717,16 @@ export const useSettingsStore = defineStore('settings', {
           this.apply(next)
           return
         }
-        const saved = cloneSettings(this.saved)
-        const draft = cloneSettings(this.draft)
-        for (const field of ['global_speed_limit_bytes_per_second', 'concurrent_tasks', 'parse_rules', 'selected_download_preset'] as const) {
-          if (JSON.stringify(draft[field]) === JSON.stringify(saved[field])) {
-            Object.assign(draft, { [field]: next[field] })
-          }
-          Object.assign(saved, { [field]: next[field] })
-        }
-        this.saved = saved
-        this.draft = draft
+        const pending = changedSettings(this.saved, this.draft)
+        this.saved = cloneSettings(next)
+        this.draft = fillMissingDefaults(next, pending)
       })
     },
   },
 })
 
-const normalizeSettings = (saved: SettingsSnapshot): SettingsSnapshot => {
-  const settings = fillMissingDefaults(defaultSettings(), saved)
-  return {
-    ...settings,
-    settings_schema_version: Math.max(4, settings.settings_schema_version),
-    ...migrateDownloadPresets(saved.download_presets?.length ? settings : { ...settings, download_presets: [], selected_download_preset: '' }),
-    parse_rules: { interval_seconds: settings.parse_rules?.interval_seconds ?? 1 },
-    download_dir: settings.download_dir?.trim() || null,
-    document_tree_output: settings.document_tree_output
-      ? {
-          tree_uri: settings.document_tree_output.tree_uri,
-          display_name: settings.document_tree_output.display_name,
-        }
-      : null,
-    ...normalizeNamingTemplate(settings, saved.settings_schema_version ?? 1),
-    naming_presets: (settings.naming_presets ?? []).map((preset) => ({ ...preset, template_version: (saved.settings_schema_version ?? 1) < 4 ? 1 : preset.template_version ?? 2 })),
-    quality: videoQualities.has(settings.quality) ? settings.quality : 'best',
-    archive_mode: archiveModes.has(settings.archive_mode) ? settings.archive_mode : 'fast',
-    archive_assets: normalizeArchiveAssets(settings.archive_assets),
-    output_extension: outputExtensions.has(settings.output_extension) ? settings.output_extension : 'mp4',
-    media_mode: ['audio_video', 'video_only', 'audio_only'].includes(settings.media_mode) ? settings.media_mode : 'audio_video',
-    audio_output_format: settings.audio_output_format === 'mp3' ? 'mp3' : 'm4s',
-    subtitle_format: settings.subtitle_format === 'ass' ? 'ass' : 'srt',
-    danmaku_format: settings.danmaku_format === 'html' || settings.danmaku_format === 'srt' || settings.danmaku_format === 'ass' ? settings.danmaku_format : 'xml',
-    duplicate_naming_strategy: duplicateNamingStrategies.has(settings.duplicate_naming_strategy)
-      ? settings.duplicate_naming_strategy
-      : 'skip_existing',
-    audio_quality: audioQualities.has(settings.audio_quality) ? settings.audio_quality : 'best',
-    codec: codecPreferences.has(settings.codec) ? settings.codec : 'auto',
-    media_preferences: cloneMediaPreferences(settings.media_preferences),
-    missing_quality_policy: missingQualityPolicies.has(settings.missing_quality_policy)
-      ? settings.missing_quality_policy
-      : 'lower',
-    ffmpeg_path: settings.ffmpeg_path?.trim() || null,
-    retain_raw_streams: settings.retain_raw_streams === true,
-    embed_cover: settings.embed_cover === true,
-    embed_subtitles: settings.embed_subtitles === true,
-    proxy_url: settings.proxy_url?.trim() || null,
-    log_level: logLevels.has(settings.log_level) ? settings.log_level : 'info',
-    data_dir: settings.data_dir?.trim() || null,
-    concurrent_tasks: Number.isInteger(settings.concurrent_tasks) && settings.concurrent_tasks >= 1 && settings.concurrent_tasks <= 16
-      ? settings.concurrent_tasks : 1,
-    retry_count: retryCounts.has(settings.retry_count) ? settings.retry_count : 3,
-    segment_count: segmentCounts.has(settings.segment_count) ? settings.segment_count : 4,
-    global_speed_limit_bytes_per_second:
-      settings.global_speed_limit_bytes_per_second && settings.global_speed_limit_bytes_per_second > 0
-        ? settings.global_speed_limit_bytes_per_second
-        : null,
-    startup_auto_recovery: settings.startup_auto_recovery === true,
-    auto_refresh_expired_urls: settings.auto_refresh_expired_urls !== false,
-  }
-}
+const normalizeSettings = (saved: SettingsSnapshot): SettingsSnapshot =>
+  fillMissingDefaults(defaultSettings(), saved)
 
 const cloneSettings = (settings: SettingsSnapshot): SettingsSnapshot => ({
   ...settings,
@@ -794,32 +737,6 @@ const cloneSettings = (settings: SettingsSnapshot): SettingsSnapshot => ({
   naming_presets: (settings.naming_presets ?? []).map((preset) => ({ ...preset })),
   media_preferences: cloneMediaPreferences(settings.media_preferences),
 })
-
-const normalizeArchiveAssets = (
-  value: SettingsSnapshot['archive_assets'] | null | undefined,
-): SettingsSnapshot['archive_assets'] => ({
-  cover: value?.cover !== false,
-  subtitles: value?.subtitles !== false,
-  danmaku: value?.danmaku !== false,
-  nfo: value?.nfo !== false,
-})
-
-const normalizeNamingTemplate = (settings: SettingsSnapshot, schema: number): Pick<SettingsSnapshot, 'naming_template' | 'naming_template_version'> => {
-  const template = settings.naming_template
-  if (!template?.trim() || template === defaultNamingTemplate) return { naming_template: defaultNamingTemplate, naming_template_version: 2 }
-  if (schema >= 4) return { naming_template: template, naming_template_version: settings.naming_template_version ?? 2 }
-  if (!settings.naming_presets?.some((p) => sameNamingTemplate(p.template, template))) {
-    const legacy = withoutNamingExtension(template)
-    const grouped = schema === 3 ? ['{parent_title}/{entry_name}'] : [
-      '{title}/P{part_index} - {part_title}', '{title}/{title} - P{part_index} - {part_title}',
-      '{collection_title}/{index} - {title}', '{series_title}/{episode_index} - {episode_title}',
-    ]
-    const flat = schema === 3 ? ['{flat_name}'] : ['{title}', '{title} - P{part_index} - {part_title}']
-    if (grouped.includes(legacy)) return { naming_template: defaultNamingTemplate, naming_template_version: 2 }
-    if (flat.includes(legacy)) return { naming_template: flatNamingTemplate, naming_template_version: 2 }
-  }
-  return { naming_template: template, naming_template_version: 1 }
-}
 
 export const validateNamingTemplate = (template: string): string | null => {
   const value = template.trim()
@@ -855,14 +772,14 @@ export const validateNamingTemplate = (template: string): string | null => {
   return null
 }
 
-export const previewTemplate = (template: string, ext: string, version: 1 | 2 = 2): string => {
+export const previewTemplate = (template: string, ext: string, version: 1 | 2 = 2, media?: Record<string, string>): string => {
   const now = new Date()
   const localDate = [
     now.getFullYear(),
     String(now.getMonth() + 1).padStart(2, '0'),
     String(now.getDate()).padStart(2, '0'),
   ].join('-')
-  const values: Record<string, string> = {
+  const values: Record<string, string> = media ? { ...media, date: localDate, ext } : {
     parent_title: '示例视频',
     entry_name: 'P1 - 开场',
     flat_name: '示例视频 - P1 - 开场',
@@ -894,6 +811,7 @@ export const previewTemplate = (template: string, ext: string, version: 1 | 2 = 
     /\{([^{}]+)\}/g,
     (_, key: string) => {
       const [name, format] = key.trim().split(':')
+      if (media && !(name in values)) return '{' + key + '}'
       const value = values[name] ?? ''
       if (!format) return value
       if (!['date', 'publish_date'].includes(name)) return ''
@@ -921,7 +839,7 @@ const errorMessage = (error: unknown): string => {
 
 export const cloneMediaPreferences = (value?: MediaPreferences): MediaPreferences => ({
   video: (value?.video ?? []).flatMap((rule) => rule.quality === 'best'
-    ? videoQualityOptions.filter((option) => /^\d+$/.test(option.value)).map((option) => ({ quality: option.value, codec: rule.codec }))
+    ? videoQualityLevels.map((option) => ({ quality: option.value, codec: rule.codec }))
     : [{ ...rule }]),
   audio: [...(value?.audio ?? [])],
   video_codecs: [...(value?.video_codecs ?? [])],

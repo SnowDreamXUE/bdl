@@ -7,17 +7,17 @@ import {
   bilibiliUserUrl,
   bilibiliVideoUrl,
   extractBilibiliInputs,
-  isSingleVideoInput,
 } from './bilibiliLinks'
 
 describe('Bilibili page links', () => {
-  it('accepts only video identities and short links in single-video mode', () => {
-    for (const input of ['BV1xx411c7mD', 'av170001', 'https://www.bilibili.com/video/BV1xx411c7mD/?p=2', 'https://b23.tv/abc', 'https://bili2233.cn/abc']) {
-      expect(isSingleVideoInput(input)).toBe(true)
-    }
-    for (const input of ['https://space.bilibili.com/42/favlist?fid=7', 'https://space.bilibili.com/42/lists/7?type=season', 'https://www.bilibili.com/bangumi/play/ss1', 'BV1xx411c7mD BV1xx411c7mE', 'https://example.com/video/BV1xx411c7mD']) {
-      expect(isSingleVideoInput(input)).toBe(false)
-    }
+  it('keeps video parts, short links and explicit collections when pasted together', () => {
+    const inputs = ['https://www.bilibili.com/video/BV1xx411c7mD/?p=2', 'https://b23.tv/abc', 'https://bili2233.cn/abc', 'https://space.bilibili.com/42/lists/7?type=season']
+    expect(extractBilibiliInputs(inputs.join('\n'))).toEqual(inputs)
+    expect(extractBilibiliInputs(inputs.map(url => url.slice('https://'.length)).join('\n'))).toEqual(inputs)
+    expect(extractBilibiliInputs('分享 bili2233.cn/abc。\nb23.tv/xyz\nhttps://bili2233.cn/abc')).toEqual([
+      'https://bili2233.cn/abc',
+      'https://b23.tv/xyz',
+    ])
   })
   it('extracts links and ids from pasted share text while ignoring titles', () => {
     expect(
@@ -40,6 +40,8 @@ describe('Bilibili page links', () => {
         '标题 https://example.com/watch?next=https://www.bilibili.com/video/BV1xx411c7mD&aid=av170001',
       ),
     ).toEqual([])
+    expect(extractBilibiliInputs('https://example.com/?next=bili2233.cn/abc bili2233.cn.example/BV1xx411c7mD')).toEqual([])
+    expect(extractBilibiliInputs('www.bilibili.com.example/video/BV1xx411c7mD example.com/?next=space.bilibili.com/42')).toEqual([])
   })
 
   it('builds safe user profile links only from numeric MID values', () => {

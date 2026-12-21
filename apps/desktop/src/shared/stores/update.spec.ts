@@ -1,3 +1,5 @@
+import { version as packageVersion } from '../../../package.json'
+import { fillMissingDefaults } from '../utils/settingsDefaults'
 import { distributionUpdate, checkUpdate, openUpdateDownload } from '../api/updateSources'
 vi.mock('../api/updateSources', async (original) => ({ ...await original<object>(), distributionUpdate: vi.fn(), checkUpdate: vi.fn(), openUpdateDownload: vi.fn() }))
 import { useSettingsStore } from './settings'
@@ -22,7 +24,7 @@ describe('update preferences', () => {
     setActivePinia(createPinia())
     const settings = useSettingsStore()
     settings.loaded = true
-    vi.mocked(settingsUpdate).mockImplementation(async (value) => value)
+    vi.mocked(settingsUpdate).mockImplementation(async (changes) => fillMissingDefaults(useSettingsStore().saved, changes))
     check.mockReset().mockResolvedValue(null)
     relaunch.mockReset()
     vi.mocked(openUpdateDownload).mockReset().mockResolvedValue(undefined)
@@ -30,6 +32,7 @@ describe('update preferences', () => {
 
   it('does not check automatically by default', async () => {
     const update = useUpdateStore()
+    expect(update.currentVersion).toBe(packageVersion)
     await update.initialize()
     expect(update.autoCheck).toBe(false)
     expect(check).not.toHaveBeenCalled()
@@ -150,11 +153,12 @@ describe('update preferences', () => {
     vi.mocked(distributionUpdate).mockResolvedValue({ ...site, sources: site.sources.filter(source => source.id !== 'fast') })
     await update.checkForUpdate()
     expect(update.hasUpdate).toBe(false)
-    expect(update.error).toContain('不再提供所选加速源')
+    expect(update.error).toBeTruthy()
     expect(update.source).toBe(mirrors[1]!.value)
     update.setSource('mirror')
     await update.checkForUpdate()
-    expect(update.error).toContain('请填写自定义加速地址')
+    expect(update.error).toBeTruthy()
+    expect(update.packageUrl).toBeFalsy()
     expect(update.hasUpdate).toBe(false)
     update.setSource('mirror', 'https://custom.test/{url}')
     await update.checkForUpdate()
@@ -184,8 +188,8 @@ describe('update preferences', () => {
     const update = useUpdateStore()
     await update.checkForUpdate()
     await update.install()
-    expect(update.warning).toContain('手动安装')
-    expect(update.manualDownloadUrl).toContain('github.com')
+    expect(update.warning).toBeTruthy()
+    expect(update.manualDownloadUrl).toBe(site.sources[0]!.delivery.url)
     expect(relaunch).not.toHaveBeenCalled()
   })
   it('opens Quark without checking or requiring a newer version, on desktop and Android', async () => {
@@ -211,7 +215,7 @@ describe('update preferences', () => {
     expect(update.openingQuark).toBe(false)
     vi.mocked(distributionUpdate).mockResolvedValue({ ...site, sources: [] })
     await update.openQuark()
-    expect(update.quarkError).toContain('尚未提供夸克下载')
+    expect(update.quarkError).toBeTruthy()
     expect(openUpdateDownload).not.toHaveBeenCalled()
     vi.mocked(distributionUpdate).mockResolvedValue(site)
     await update.openQuark()

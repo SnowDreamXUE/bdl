@@ -1,0 +1,86 @@
+<script setup lang="ts">
+import { computed } from 'vue';
+import { isMobilePlatform } from '../../platform/environment';
+import { useSettingsStore } from '../../stores/settings';
+import { defaultDownloadDraft, workflowOutputs } from '../../utils/downloadWorkflow';
+
+defineProps<{ mobile?: boolean }>();
+const settings = useSettingsStore();
+const savedPreset = computed(() => defaultDownloadDraft(settings.saved));
+const savedOutput = computed(() => workflowOutputs(savedPreset.value.workflow).join('、'));
+const savedDirectory = computed(() => isMobilePlatform()
+  ? settings.saved.document_tree_output?.display_name || '尚未选择保存目录'
+  : settings.saved.download_dir || 'downloads',
+);
+</script>
+<template>
+  <footer class="parse-download-summary workspace-surface" :class="{ 'is-mobile': mobile }" aria-label="下载操作">
+    <div v-if="!mobile" class="download-summary-details">
+      <span class="truncate" :title="savedOutput"><strong>{{ savedPreset.name || '下载内容' }}</strong> · {{ savedOutput }}</span>
+      <span v-if="savedDirectory" class="download-summary-directory">
+        <UIcon name="i-tabler-folder" class="size-4 shrink-0" aria-hidden="true" />
+        <span class="truncate" :title="savedDirectory">{{ savedDirectory }}</span>
+      </span>
+    </div>
+    <slot />
+  </footer>
+</template>
+<style scoped>
+.parse-download-summary {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding-top: 0.75rem;
+}
+
+.download-summary-details {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+  max-width: 25rem;
+  color: var(--color-muted);
+  font-size: var(--font-12);
+}
+
+.parse-download-summary:not(.is-mobile) {
+  flex-wrap: wrap;
+  row-gap: var(--space-10);
+  padding: 0.625rem 0.875rem;
+}
+
+.workspace-surface .download-summary-details {
+  flex: 1 1 11rem;
+  color: var(--workspace-muted);
+}
+
+.parse-download-summary:not(.is-mobile) > :slotted(.download-summary-actions) {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  min-width: 0;
+  max-width: 100%;
+  margin-inline-start: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.download-summary-details strong {
+  color: var(--color-text);
+  font-weight: 500;
+}
+
+.download-summary-directory {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.parse-download-summary.is-mobile {
+  display: block;
+  container-type: inline-size;
+  padding: var(--space-6) var(--space-8);
+}
+
+</style>

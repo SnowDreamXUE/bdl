@@ -3,7 +3,7 @@
 //! Network resolution stays in [`crate::state::AppState`]. This module owns the
 //! deterministic rules that turn resolver pages into one stable source tree.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bdl_core::ids::PartId;
 use bdl_core::input::{ClassifiedInput, classify_input};
@@ -287,7 +287,16 @@ pub(crate) fn normalize_selected_part_ids(
             .map(|item| item.parts.iter().map(|part| part.id.clone()));
 
         if let Some(hydrated_parts) = hydrated_parts {
-            normalized.extend(hydrated_parts.filter(|part_id| seen.insert(part_id.clone())));
+            let limit = if tree.source.kind.selects_list_episode() {
+                1
+            } else {
+                usize::MAX
+            };
+            normalized.extend(
+                hydrated_parts
+                    .take(limit)
+                    .filter(|part_id| seen.insert(part_id.clone())),
+            );
         } else if seen.insert(part_id.clone()) {
             normalized.push(part_id.clone());
         }
@@ -296,21 +305,37 @@ pub(crate) fn normalize_selected_part_ids(
     normalized
 }
 
+// Keep the requested display order while grouping parts of a post together.
+// The original source positions still drive episode and file numbering.
+pub(crate) fn selected_posts<'a>(
+    tree: &'a NormalizedSourceTree,
+    selected: &[PartId],
+) -> Vec<(&'a NormalizedItem, &'a PartId)> {
+    let items: HashMap<_, _> = tree
+        .groups
+        .iter()
+        .flat_map(|group| &group.items)
+        .flat_map(|item| {
+            item.parts
+                .iter()
+                .map(move |part| (&part.id, (item, &part.id)))
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    selected
+        .iter()
+        .filter_map(|id| items.get(id).copied())
+        .filter(|(item, _)| seen.insert(&item.id))
+        .collect()
+}
+
 pub(crate) fn expand_selected_posts(
     tree: &NormalizedSourceTree,
     selected: &[PartId],
 ) -> Vec<PartId> {
-    let wanted: HashSet<_> = selected.iter().collect();
-    let mut posts = tree
-        .groups
-        .iter()
-        .flat_map(|group| &group.items)
-        .filter(|item| item.parts.iter().any(|part| wanted.contains(&part.id)))
-        .collect::<Vec<_>>();
-    posts.sort_by_key(|item| item.nfo_metadata.index);
-    posts
+    selected_posts(tree, selected)
         .into_iter()
-        .flat_map(|item| item.parts.iter().map(|part| part.id.clone()))
+        .flat_map(|(item, _)| item.parts.iter().map(|part| part.id.clone()))
         .collect()
 }
 
@@ -321,7 +346,10 @@ pub(crate) fn hydrate_placeholder_part(
     hydrated: NormalizedSourceTree,
 ) -> BdlResult<Vec<PartId>> {
     let mut hydrated_item = hydrated_item_for_target(hydrated, target_cid)?;
-    let hydrated_part_ids = selected_hydrated_part_ids(&hydrated_item.parts, target_cid)?;
+    let mut hydrated_part_ids = selected_hydrated_part_ids(&hydrated_item.parts, target_cid)?;
+    if tree.source.kind.selects_list_episode() && target_cid.is_none() {
+        hydrated_part_ids.truncate(1);
+    }
     if hydrated_part_ids.is_empty() {
         return Err(BdlError::Planning {
             message: format!("选中的分 P `{}` 没有可下载分 P。", placeholder_id.0),
@@ -568,6 +596,8 @@ mod tests {
             model::{NormalizedGroup, SourceSummary},
         };
         let group = |id: &str, page_number| NormalizedGroup {
+            section_count: None,
+            section_cover_url: None,
             id: GroupId(id.into()),
             kind: "collection_section".into(),
             title: id.into(),
@@ -582,6 +612,7 @@ mod tests {
         };
         let mut tree = NormalizedSourceTree {
             source: SourceSummary {
+                cover_url: None,
                 id: SourceId("collection:test".into()),
                 kind: SourceKind::Collection,
                 input: "".into(),
@@ -624,12 +655,15 @@ mod tests {
     #[test]
     fn hydration_keeps_list_publish_date_when_video_detail_lacks_it() {
         let mut target = NormalizedItem {
+            statistics: None,
+            list_structure: None,
             episode_number: None,
             collection: None,
             nfo_metadata: Default::default(),
             id: ItemId("item:target".to_owned()),
             title: "target".to_owned(),
             owner_name: None,
+            owner_avatar_url: None,
             owner_mid: None,
             publish_date: None,
             cover_url: None,
@@ -637,12 +671,15 @@ mod tests {
             parts: Vec::new(),
         };
         let fallback = NormalizedItem {
+            statistics: None,
+            list_structure: None,
             episode_number: None,
             collection: None,
             nfo_metadata: Default::default(),
             id: ItemId("item:fallback".to_owned()),
             title: "fallback".to_owned(),
             owner_name: None,
+            owner_avatar_url: None,
             owner_mid: None,
             publish_date: Some("2025-12-31".to_owned()),
             cover_url: None,

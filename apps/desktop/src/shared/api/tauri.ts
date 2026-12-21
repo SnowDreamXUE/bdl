@@ -9,14 +9,17 @@ import type {
   OperationErrorRecord,
   AccountLibraryFolderKind,
   AccountLibraryPage,
+  PlaybackHistoryPage,
+  PlaybackCursor,
   BulkQueueResult,
   DiagnosticsExportResponse,
   DiagnosticEnvironment,
   DocumentTreeDirectory,
   DownloadTask,
+  DownloadWorkflow,
   DownloadDirectoryHealth,
   DuplicateTaskPolicy,
-  MaintenanceResult,
+  CleanupResult,
   LogMaintenanceUsage,
   TaskLogCleanup,
   EnvironmentHealthSnapshot,
@@ -32,6 +35,8 @@ import type {
   SelectionCreateTasksResult,
   PreparationJob,
   SelectionSizeEstimate,
+  StreamFormat,
+  StreamKey,
   StartupRecoverySnapshot,
   VideoCodecPreference,
 } from './dto'
@@ -77,6 +82,8 @@ export interface ParseLoadAllRequest {
 }
 
 export interface SelectionCreateTasksRequest {
+  manual_streams?: { part_id: string; video: StreamKey | null; audio: StreamKey | null }
+  download_workflow?: DownloadWorkflow
   download_preset_id?: string
   source_id: string
   part_ids: string[]
@@ -105,6 +112,7 @@ export interface SelectionCreateTasksRequest {
 }
 
 export interface SelectionEstimateSizeRequest {
+  download_workflow?: DownloadWorkflow
   download_preset_id?: string
   source_id: string
   part_ids: string[]
@@ -152,6 +160,9 @@ export const parseCreateSource = (request: ParseCreateSourceRequest, operationId
 export const parseLoadMore = (request: ParseSourcePageRequest) =>
   invokeCommand<NormalizedSourceTree>('parse_load_more', { request })
 
+export const parseLoadSection = (request: ParseSourcePageRequest, groupId: string) =>
+  invokeCommand<NormalizedSourceTree>('parse_load_section', { request, groupId })
+
 export const parseLoadPage = (request: ParseSourcePageRequest & { page_number: number }) =>
   invokeCommand<{ tree: NormalizedSourceTree; item_ids: string[] }>('parse_load_page', { request })
 
@@ -184,9 +195,14 @@ export const selectionEnqueueBatch = (request: SelectionCreateTasksRequest, snap
 export const selectionSubmitTasks = (request: SelectionCreateTasksRequest, snapshot: NormalizedSourceTree, origin: string) =>
   invokeCommand<PreparationJob>('selection_submit_tasks', { request, snapshot, origin })
 export const preparationList = () => invokeCommand<PreparationJob[]>('preparation_list')
+export const preparationSetPaused = (jobId: string, paused: boolean) =>
+  invokeCommand<void>('preparation_set_paused', { jobId, paused })
 export const preparationCancel = (jobId: string) => invokeCommand<void>('preparation_cancel', { jobId })
 export const preparationConfirm = (jobId: string, policy: DuplicateTaskPolicy) => invokeCommand<void>('preparation_confirm', { jobId, policy })
 export const preparationDismiss = (jobId: string) => invokeCommand<void>('preparation_dismiss', { jobId })
+
+export const inspectMediaStreams = (snapshot: NormalizedSourceTree, partId: string, operationId: string) =>
+  invokeCommand<StreamFormat[]>('inspect_media_streams', { snapshot, partId, operationId })
 
 export const selectionEstimateSize = (request: SelectionEstimateSizeRequest, snapshot: NormalizedSourceTree) =>
   invokeCommand<SelectionSizeEstimate>('selection_estimate_size', { request, snapshot })
@@ -194,8 +210,8 @@ export const selectionEstimateSize = (request: SelectionEstimateSizeRequest, sna
 export const selectionPrepare = (sourceId: string, partIds: string[], snapshot: NormalizedSourceTree, operationId: string) =>
   invokeCommand<NormalizedSourceTree>('selection_prepare', { sourceId, partIds, snapshot, operationId })
 
-export const mobilePickExportDirectory = () =>
-  invokeCommand<DocumentTreeDirectory>('mobile_pick_export_directory')
+export const mobilePickExportDirectory = (persist = true) =>
+  invokeCommand<DocumentTreeDirectory | null>('mobile_pick_export_directory', { persist })
 
 export const writeNativeClipboardText = (text: string, android: boolean) =>
   invokeCommand<void>(android ? 'mobile_write_clipboard_text' : 'desktop_write_clipboard_text', { text })
@@ -280,12 +296,15 @@ export const accountLogout = () => invokeCommand<AccountSummary>('account_logout
 
 export const accountVerify = () => invokeCommand<AccountSummary>('account_verify')
 
+export const accountPlaybackHistory = (cursor: PlaybackCursor | null) =>
+  invokeCommand<PlaybackHistoryPage>('account_playback_history', { cursor })
+
 export const accountLibraryList = (request: AccountLibraryRequest) =>
   invokeCommand<AccountLibraryPage>('account_library_list', { request })
 
 export const settingsGet = () => invokeCommand<SettingsSnapshot>('settings_get')
 
-export const settingsUpdate = (settings: SettingsSnapshot) =>
+export const settingsUpdate = (settings: Record<string, unknown>) =>
   invokeCommand<SettingsSnapshot>('settings_update', { settings })
 
 export const environmentHealth = (request: EnvironmentHealthRequest) =>
@@ -294,9 +313,9 @@ export const environmentHealth = (request: EnvironmentHealthRequest) =>
 export const environmentCreateDownloadDirectory = (path: string) =>
   invokeCommand<DownloadDirectoryHealth>('environment_create_download_directory', { request: { path } })
 
-export const maintenanceCleanupCache = () => invokeCommand<MaintenanceResult>('maintenance_cleanup_cache')
+export const maintenanceCleanupCache = (treeUri?: string) => invokeCommand<CleanupResult>('maintenance_cleanup_cache', { treeUri })
 
-export const maintenanceCleanupTemp = (token: string) => invokeCommand<MaintenanceResult>('maintenance_cleanup_temp', { token })
+export const maintenanceCleanupTemp = (token: string) => invokeCommand<CleanupResult>('maintenance_cleanup_temp', { token })
 
 export const maintenanceLogUsage = () => invokeCommand<LogMaintenanceUsage>('maintenance_log_usage')
 export const maintenanceCleanupLogs = async () => {

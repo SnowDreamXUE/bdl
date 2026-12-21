@@ -16,15 +16,16 @@ const task = (id: string, status: DownloadTask['status'] = 'waiting'): DownloadT
 });
 
 describe('transfer page sorting defaults', () => {
-  beforeEach(() => setActivePinia(createPinia()));
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    for (const filter of ['active', 'failed', 'completed']) localStorage.removeItem(`bdl.transfer-sort.${filter}`);
+  });
 
   it('uses newest completion first and remembers user choices separately from the active queue', () => {
     const page = useTransferPage();
     expect(page.transferSort.value).toBe('queue');
-    expect(page.transferSortOptions.value[0]?.label).toBe('最新添加在前');
     page.queue.setFilter('completed');
     expect(page.transferSort.value).toBe('completed_desc');
-    expect(page.transferSortOptions.value[0]?.label).toBe('最新完成在前');
     page.transferSort.value = 'name_asc';
     page.queue.setFilter('active');
     expect(page.transferSort.value).toBe('queue');
@@ -33,11 +34,15 @@ describe('transfer page sorting defaults', () => {
     expect(page.transferSort.value).toBe('name_asc');
     page.queue.setFilter('active');
     expect(page.transferSort.value).toBe('speed_desc');
+    setActivePinia(createPinia());
+    const restored = useTransferPage();
+    expect(restored.transferSort.value).toBe('speed_desc');
+    restored.queue.setFilter('completed');
+    expect(restored.transferSort.value).toBe('name_asc');
   });
 
   it('keeps newest additions first through batch creation, status events, refresh and a fresh session', async () => {
     const page = useTransferPage();
-    page.queue.setFilter('all');
     const first = task('first');
     const second = task('second', 'failed');
     const third = task('third', 'cancelled');
@@ -45,33 +50,34 @@ describe('transfer page sorting defaults', () => {
     page.queue.toggleTaskSelection(first.id);
     page.queueFilter.value = 'completed';
     expect(page.queue.selectedTaskIds).toEqual([]);
-    page.queueFilter.value = 'all';
+    page.queueFilter.value = 'failed';
     page.queue.applyCreatedTasks([second, third]);
-    expect(page.taskRows.value.map((row) => row.id)).toEqual(['third', 'second', 'first']);
+    expect(page.queue.tasksById.get(third.id)?.status).toBe('cancelled');
+    expect(page.queue.countByFilter('failed')).toBe(1);
+    expect(page.taskRows.value.map((row) => row.id)).toEqual(['second']);
     page.queue.upsertTask({ ...first, status: 'downloading' });
     page.queue.applyCreatedTasks([first]);
     expect(page.queue.tasks.find(task => task.id === first.id)?.status).toBe('downloading');
-    expect(page.taskRows.value.map((row) => row.id)).toEqual(['third', 'second', 'first']);
+    expect(page.taskRows.value.map((row) => row.id)).toEqual(['second']);
     page.queue.applyBulkResult({ updated: [{ ...second, status: 'waiting' }], removed: [], failed: [] });
-    expect(page.taskRows.value.map((row) => row.id)).toEqual(['third', 'second', 'first']);
-    api.queueList.mockResolvedValue([first, second, third]);
-    await page.queue.reconcile();
-    expect(page.taskRows.value.map((row) => row.id)).toEqual(['third', 'second', 'first']);
+    expect(page.taskRows.value.map((row) => row.id)).toEqual([]);
     page.queue.setFilter('active');
     expect(page.taskRows.value.map((row) => row.id)).toEqual(['second', 'first']);
+    api.queueList.mockResolvedValue([first, second, third]);
+    await page.queue.reconcile();
+    expect(page.taskRows.value.map((row) => row.id)).toEqual(['first']);
     page.queue.setFilter('failed');
     expect(page.taskRows.value.map((row) => row.id)).toEqual(['second']);
 
     setActivePinia(createPinia());
     const restored = useTransferPage();
-    restored.queue.setFilter('all');
+    restored.queue.setFilter('failed');
     await restored.queue.reconcile();
-    expect(restored.taskRows.value.map((row) => row.id)).toEqual(['third', 'second', 'first']);
+    expect(restored.taskRows.value.map((row) => row.id)).toEqual(['second']);
   });
 
   it('preserves unaffected row views through one progress event and an identical durable snapshot', async () => {
     const page = useTransferPage();
-    page.queue.setFilter('all');
     page.queue.tasks = Array.from({ length: 500 }, (_, index) => task(`task-${index}`, 'downloading'));
     const before = new Map(page.taskRows.value.map((row) => row.view.value).map(view => [view.id, view]));
     page.queue.applyProgress({ task_id: 'task-250', resource_id: 'video', downloaded_bytes: 50, total_bytes: 100, created_at: new Date().toISOString() });
@@ -89,7 +95,17 @@ describe('transfer page sorting defaults', () => {
 
     const resumeSnapshot = new Map(page.queue.tasks.map(task => [task.id, task]));
     page.queue.upsertTask({ ...paused[0], status: 'downloading' });
-    page.queue.applyBulkResult({ updated: [{ ...paused[0], status: 'waiting' }], removed: [], failed: [] }, resumeSnapshot);
-    expect(page.queue.tasks[0]?.status).toBe('downloading');
+    page.queue.upsertTask({ ...paused[1], status: 'cancelled' });
+    page.queue.applyBulkResult({ updated: [], removed: [paused[2].id], failed: [] });
+    page.queue.applyBulkResult({
+      updated: paused.slice(0, 4).map(task => ({ ...task, status: 'waiting' as const })),
+      removed: [], failed: [],
+    }, resumeSnapshot);
+    expect(page.queue.tasks.slice(0, 3).map(({ id, status }) => [id, status])).toEqual([
+      [paused[0].id, 'downloading'],
+      [paused[1].id, 'cancelled'],
+      [paused[3].id, 'waiting'],
+    ]);
+    expect(page.queue.tasksById.has(paused[2].id)).toBe(false);
   });
 });

@@ -25,6 +25,69 @@ fn legacy_media_configuration_migrates_once_without_losing_outputs() {
 }
 
 #[test]
+fn presets_can_be_cleared_and_created_without_changing_the_default() {
+    let mut settings = AppSettings::default().normalized();
+    let mut preset = settings.download_presets[0].clone();
+    settings.download_presets.clear();
+    settings.selected_download_preset.clear();
+    let settings: AppSettings =
+        serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+    let mut settings = settings.normalized();
+    settings.validate().unwrap();
+    assert!(settings.download_presets.is_empty());
+    settings.quality = "80".into();
+    preset.workflow.quality = "120".into();
+    assert_eq!(preset.resolved_workflow(&settings).quality, "80");
+    preset.custom_media = true;
+    settings.download_presets.push(preset);
+    let restored: AppSettings =
+        serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+    let restored = restored.normalized();
+    restored.validate().unwrap();
+    assert!(restored.selected_download_preset.is_empty());
+    assert_eq!(
+        restored.download_presets[0]
+            .resolved_workflow(&restored)
+            .quality,
+        "120"
+    );
+}
+
+#[test]
+fn saved_qualities_drop_only_sdr_and_keep_track_order_and_codecs() {
+    let mut settings = AppSettings::default().normalized();
+    settings.quality = "sdr".into();
+    settings.media_preferences = serde_json::from_value(serde_json::json!({
+        "video": [
+            {"quality": "120", "codec": "av1"},
+            {"quality": "sdr", "codec": "auto"},
+            {"quality": "125", "codec": "hevc"}
+        ],
+        "audio": ["30280"]
+    }))
+    .unwrap();
+    settings.download_presets[0].workflow.quality = "sdr".into();
+    settings.download_presets[0].workflow.media_preferences = settings.media_preferences.clone();
+    settings.download_presets[1].workflow.quality = "126".into();
+
+    let settings = settings.normalized();
+    settings.validate().unwrap();
+    let prefs = &settings.media_preferences;
+    assert_eq!(settings.quality, "best");
+    assert_eq!(prefs.video.len(), 2);
+    assert_eq!(prefs.video[0].quality, "120");
+    assert_eq!(prefs.video[0].codec, "av1");
+    assert_eq!(prefs.video[1].quality, "125");
+    assert_eq!(prefs.video[1].codec, "hevc");
+    assert_eq!(prefs.audio, ["30280"]);
+    let workflow = &settings.download_presets[0].workflow;
+    assert_eq!(workflow.quality, "best");
+    assert_eq!(&workflow.media_preferences, prefs);
+    assert_eq!(settings.download_presets[1].workflow.quality, "126");
+    assert_eq!(settings.clone().normalized(), settings);
+}
+
+#[test]
 fn recipes_validate_outputs_default_and_names() {
     let mut settings = AppSettings::default().normalized();
     settings.validate().unwrap();
@@ -95,7 +158,10 @@ fn settings_partial_config_preserves_choices_through_save_and_reload() {
     settings.validate().unwrap();
     let complete = serde_json::to_value(&settings).unwrap();
     assert!(complete.get("parse_batch_size").is_none());
-    assert_eq!(complete["parse_rules"], saved["parse_rules"]);
+    assert_eq!(
+        complete["parse_rules"],
+        serde_json::json!({ "interval_seconds": 2, "auto_parse": false })
+    );
     for (key, value) in saved.as_object().unwrap() {
         if key == "future_unknown_option" {
             continue;
@@ -224,7 +290,7 @@ fn settings_normalization_preserves_explicit_single_segment_without_version() {
             .expect("legacy settings should deserialize");
     let migrated = legacy.normalized();
 
-    assert_eq!(migrated.settings_schema_version, 4);
+    assert_eq!(migrated.settings_schema_version, 5);
     assert_eq!(migrated.naming_template, "{title}");
     assert_eq!(migrated.segment_count, 1);
 
@@ -373,6 +439,7 @@ fn quality_is_separate_from_content_presets_and_history_name_is_migrated() {
         .push(bdl_core::workflow::DownloadPreset {
             id: "migrated".into(),
             name: "原下载配置".into(),
+            custom_media: false,
             workflow: bdl_core::workflow::DownloadWorkflow::default(),
         });
     let new = old.normalized();

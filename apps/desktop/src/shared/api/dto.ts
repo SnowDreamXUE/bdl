@@ -3,6 +3,7 @@ export type SourceKind =
   'video' | 'bangumi' | 'cheese' | 'favorite' | 'watch_later' | 'collection' | 'series' | 'uploader' | 'unknown';
 
 export interface SourceSummary {
+  cover_url?: string | null;
   id: string;
   kind: SourceKind;
   input: string;
@@ -18,6 +19,8 @@ export interface NormalizedSourceTree {
 }
 
 export interface NormalizedGroup {
+  section_count?: number;
+  section_cover_url?: string | null;
   id: string;
   kind: string;
   title: string;
@@ -33,14 +36,34 @@ export interface PageState {
   has_more: boolean;
 }
 
+export interface CollectionEpisodeInfo {
+  title?: string | null;
+  play_count?: number | null;
+  danmaku_count?: number | null;
+}
+
 export interface NormalizedItem {
+  list_structure?: { kind: 'collection' } | { kind: 'multi_part'; count: number } | null;
   id: string;
-  collection?: { season_id: number; title: string; section: string | null; index: number | null } | null;
+  collection?: {
+    cover_url?: string | null;
+    section_cover_url?: string | null;
+    section_episode_count?: number | null;
+    episode?: CollectionEpisodeInfo | null;
+    episode_count?: number | null;
+    section_count?: number | null;
+    season_id: number;
+    title: string;
+    section: string | null;
+    index: number | null;
+  } | null;
   episode_number?: number | null;
-  nfo_metadata?: { index: number };
+  statistics?: { view?: number | null; danmaku?: number | null; favorite?: number | null } | null;
+  nfo_metadata?: { index: number; description?: string };
   title: string;
   owner_name: string | null;
   owner_mid?: number | null;
+  owner_avatar_url?: string | null;
   publish_date?: string | null;
   cover_url: string | null;
   duration_seconds: number | null;
@@ -58,7 +81,29 @@ export interface NormalizedPart {
   assets: DerivedAsset[];
 }
 
+export interface StreamDetails {
+  width: number | null;
+  height: number | null;
+  frame_rate: string | null;
+  size: number | null;
+}
+
+export interface StreamKey {
+  quality: number;
+  codec: StreamCodec;
+  bandwidth: number | null;
+}
+
+export interface StreamFormat {
+  kind: MediaKind;
+  key: StreamKey;
+  details: StreamDetails;
+  preferred: boolean;
+  selectable: boolean;
+}
+
 export interface MediaStream {
+  details?: StreamDetails;
   id: string;
   kind: MediaKind;
   quality: StreamQuality;
@@ -106,14 +151,6 @@ export interface DocumentTreeDirectory {
   display_name: string;
 }
 
-export type DownloadExportTarget = {
-  kind: 'document_tree';
-  tree_uri: string;
-  relative_path: string;
-  duplicate_naming_strategy: DuplicateNamingStrategy;
-  document_uri: string | null;
-};
-
 export interface DownloadTask {
   id: string;
   title: string;
@@ -122,7 +159,7 @@ export interface DownloadTask {
   completed_at?: string | null;
   resources: DownloadResource[];
   output_path: string;
-  export_target?: DownloadExportTarget | null;
+  export_target?: { relative_path: string } | null;
   refresh_intent: DownloadTaskRefreshIntent | null;
   media_selection: DownloadTaskMediaSelection;
   scheduled_at: string | null;
@@ -145,7 +182,7 @@ export interface SelectionCreateTasksResult {
   requires_confirmation: boolean;
 }
 
-export type PreparationStatus = 'queued' | 'preparing' | 'awaiting_confirmation' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
+export type PreparationStatus = 'queued' | 'preparing' | 'paused' | 'awaiting_confirmation' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
 export interface PreparationJob {
   id: string;
   title: string;
@@ -156,6 +193,7 @@ export interface PreparationJob {
   processed: number;
   total: number;
   created: number;
+  created_task_ids?: string[] | null;
   skipped_existing: number;
   duplicates: DuplicateTaskMatch[];
   error: { problem?: PublicError | null; code: string; message: string; detail?: string } | null;
@@ -183,35 +221,21 @@ export type DownloadTaskRefreshInput =
   | { kind: 'cheese_episode'; ep_id: number };
 
 export interface DownloadTaskMediaSelection {
-  post?: { pending: unknown[]; replay?: DownloadTask[]; finished: DownloadTask[]; total: number };
-  owned_document_uris?: string[];
-  preserved_document_uris?: string[];
-  workflow?: DownloadWorkflow | null;
-  artifacts?: DownloadArtifact[];
+  post?: { remaining: number; finished: Pick<DownloadTask, 'output_path' | 'refresh_intent'>[]; total: number };
   video_quality: string;
   audio_quality: string;
   video_codec: string;
   audio_codec?: string | null;
   audio_bandwidth?: number | null;
   container: string;
-  processing?: {
-    retain_raw_streams: boolean;
-    embed_cover: boolean;
-    embed_subtitles: boolean;
-    archive_assets?: SettingsSnapshot['archive_assets'] | null;
-    subtitle_format?: SettingsSnapshot['subtitle_format'] | null;
-    danmaku_format?: SettingsSnapshot['danmaku_format'] | null;
-  } | null;
 }
 
 export interface DownloadResource {
   id: string;
   kind: DownloadResourceKind;
   intent: DownloadResourceIntent;
-  current_urls: string[];
-  headers: HeaderPair[];
+  cover_url?: string;
   target_path: string;
-  temp_path: string;
   status: ResourceStatus;
 }
 
@@ -305,6 +329,8 @@ export interface SettingsSnapshot {
   usage_notice_acknowledged: boolean;
   auto_check_updates: boolean;
   theme_preference: 'system' | 'light' | 'dark';
+  tray_enabled: boolean;
+  close_to_tray: boolean;
   parse_rules: ParseRules;
   download_dir: string | null;
   document_tree_output: DocumentTreeDirectory | null;
@@ -415,21 +441,15 @@ export interface DownloadWorkflow {
   missing_quality_policy: MissingQualityPolicy;
 }
 export interface DownloadPreset {
+  custom_media?: boolean;
   id: string;
   name: string;
   workflow: DownloadWorkflow;
 }
-export interface DownloadArtifact {
-  path: string;
-  intent: DownloadResourceIntent | null;
-  resource_id: string | null;
-  original: boolean;
-  document_uri?: string | null;
-}
-
-export interface MaintenanceResult {
+export interface CleanupResult {
   removed_files: number;
-  path: string;
+  removed_bytes: number;
+  unverified_exports: number;
 }
 
 export interface LogMaintenanceUsage {
@@ -503,7 +523,9 @@ export interface AccountLibraryFolder {
   cover_url: string | null;
   owner_name: string | null;
   owner_mid: string | null;
+  owner_avatar_url?: string | null;
   media_count: number;
+  expired: boolean;
   source_url: string;
 }
 
@@ -531,15 +553,36 @@ export interface QrLoginPollResponse {
 }
 
 export interface ParseRules {
+  auto_parse: boolean;
   interval_seconds: number;
 }
 
-export type LibraryCategory = AccountLibraryFolderKind | 'watch_later';
-export type LibraryContentSource = Pick<AccountLibraryFolder, 'title' | 'source_url' | 'owner_name' | 'media_count'> & {
+export type LibraryCategory = AccountLibraryFolderKind | 'watch_later' | 'history';
+export type LibraryContentSource = Pick<AccountLibraryFolder, 'title' | 'source_url' | 'owner_name' | 'owner_avatar_url' | 'media_count'> & {
+  owner_mid?: string | null;
   kind?: LibraryCategory;
   parsed_source_id?: string;
   cover_url?: string | null;
 };
 
-export type LibraryBrowseItem = Omit<AccountLibraryFolder, 'kind'> & { kind: LibraryCategory };
-export type LibraryBrowsePage = Omit<AccountLibraryPage, 'items'> & { items: LibraryBrowseItem[] };
+export interface PlaybackCursor {
+  max: number;
+  view_at: number;
+  business: string;
+}
+interface LibraryVideoMetadata {
+  play_count?: number | null;
+  duration_seconds?: number | null;
+  bvid?: string | null;
+  aid?: number | null;
+  cid?: number | null;
+  page_number?: number | null;
+  grouped_video?: boolean;
+}
+export type PlaybackEntry = Pick<AccountLibraryFolder, 'media_id' | 'title' | 'source_url' | 'cover_url' | 'owner_name' | 'owner_mid' | 'owner_avatar_url'> & LibraryVideoMetadata & { viewed_at: number };
+export interface PlaybackHistoryPage {
+  items: PlaybackEntry[];
+  next_cursor: PlaybackCursor | null;
+}
+export type LibraryBrowseItem = Omit<AccountLibraryFolder, 'kind'> & LibraryVideoMetadata & { kind: LibraryCategory; viewed_at?: number };
+export type LibraryBrowsePage = Omit<AccountLibraryPage, 'items' | 'total'> & { items: LibraryBrowseItem[]; total: number | null };

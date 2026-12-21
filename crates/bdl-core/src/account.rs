@@ -1,11 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use bpi_rs::BpiClient;
 use bpi_rs::fav::info::{CollectedFolderItem, CreatedFolderItem, CreatedFolderListData};
-use bpi_rs::fav::{FavCollectedListParams, FavCreatedListParams};
+use bpi_rs::fav::{FavCollectedListParams, FavCreatedListParams, FavResourceInfosParams};
 use bpi_rs::ids::Mid;
 use bpi_rs::login::LoginNav;
 use bpi_rs::login::LoginQrPollParams;
+use bpi_rs::session::cookie::{format_cookie_pairs, parse_cookie_header};
+use bpi_rs::user::UserCardsParams;
 use qrcode::QrCode;
 use qrcode::render::svg;
 use serde::{Deserialize, Serialize};
@@ -23,10 +26,14 @@ pub struct ImportedCookie {
 impl ImportedCookie {
     pub fn parse(raw: impl Into<String>) -> BdlResult<Self> {
         let raw = raw.into();
-        let pairs = parse_cookie_pairs(&raw);
+        let entries = parse_cookie_pairs(raw.trim())?;
+        let pairs = entries
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect();
         require_cookie(&pairs, "SESSDATA")?;
         require_cookie(&pairs, "bili_jct")?;
-
+        let raw = format_cookie_pairs(&entries);
         Ok(Self { raw, pairs })
     }
 
@@ -64,7 +71,9 @@ pub struct AccountLibraryFolder {
     pub cover_url: Option<String>,
     pub owner_name: Option<String>,
     pub owner_mid: Option<String>,
+    pub owner_avatar_url: Option<String>,
     pub media_count: u32,
+    pub expired: bool,
     pub source_url: String,
 }
 
@@ -134,8 +143,10 @@ impl AccountLibraryFolder {
             description: None,
             cover_url: None,
             owner_name: None,
+            owner_avatar_url: None,
             owner_mid: Some(folder.mid.to_string()),
             media_count: folder.media_count,
+            expired: false,
             source_url: favorite_source_url(
                 folder.mid,
                 folder.id,
@@ -152,8 +163,11 @@ impl AccountLibraryFolder {
             description: non_blank(folder.intro),
             cover_url: normalize_remote_url(folder.cover),
             owner_name: non_blank(folder.upper.name),
+            owner_avatar_url: normalize_remote_url(folder.upper.face),
             owner_mid: Some(folder.mid.to_string()),
             media_count: folder.media_count,
+            // A removed subscription can still have a cover and a nonzero item count.
+            expired: folder.state == 1,
             source_url: favorite_source_url(
                 folder.mid,
                 folder.id,
@@ -194,15 +208,187 @@ pub async fn account_library_page(
                 .map_err(|error| BdlError::Account {
                     message: error.to_string(),
                 })?;
-            let data = client
+            let mut data = client
                 .fav()
                 .collected_list(params)
                 .await
                 .map_err(|error| crate::error::bpi_error(error))?;
+            load_collection_avatars(&client, &mut data.list).await;
             Ok(AccountLibraryPage::from_collected(
                 page, page_size, data.count, data.list,
             ))
         }
+    }
+}
+
+async fn load_collection_avatars(client: &BpiClient, folders: &mut [CollectedFolderItem]) {
+    let missing = folders
+        .iter()
+        .filter(|folder| folder.state != 1 && folder.upper.face.trim().is_empty())
+        .filter_map(|folder| Mid::new(folder.upper.mid).ok())
+        .collect::<BTreeSet<_>>();
+    let Ok(params) = UserCardsParams::new(missing) else {
+        return;
+    };
+    // The subscription list is already complete. Bound the time spent on its optional portraits.
+    let users = client.user();
+    let Ok(Ok(cards)) = tokio::time::timeout(Duration::from_secs(2), users.cards(params)).await
+    else {
+        return;
+    };
+    let faces: BTreeMap<_, _> = cards.into_iter().map(|c| (c.mid.get(), c.face)).collect();
+    for folder in folders {
+        if folder.state != 1
+            && folder.upper.face.trim().is_empty()
+            && let Some(face) = faces.get(&folder.upper.mid)
+        {
+            folder.upper.face.clone_from(face);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackCursor {
+    pub max: u64,
+    pub view_at: u64,
+    pub business: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlaybackEntry {
+    pub media_id: String,
+    pub bvid: Option<String>,
+    pub aid: Option<u64>,
+    pub cid: Option<u64>,
+    pub page_number: Option<u32>,
+    pub grouped_video: bool,
+    pub title: String,
+    pub source_url: String,
+    pub cover_url: Option<String>,
+    pub owner_name: Option<String>,
+    pub owner_mid: Option<String>,
+    pub owner_avatar_url: Option<String>,
+    pub viewed_at: u64,
+    pub duration_seconds: Option<u32>,
+    pub play_count: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlaybackHistoryPage {
+    pub items: Vec<PlaybackEntry>,
+    pub next_cursor: Option<PlaybackCursor>,
+}
+
+pub async fn playback_history_page(
+    cookie: &str,
+    cursor: Option<PlaybackCursor>,
+) -> BdlResult<PlaybackHistoryPage> {
+    use bpi_rs::historytoview::{HistoryListParams, HistoryListType};
+    let client = BpiClient::builder()
+        .cookie(cookie)
+        .build()
+        .map_err(crate::error::bpi_error)?;
+    let mut params = HistoryListParams::new()
+        .with_type(HistoryListType::Archive)
+        .with_page_size(20)
+        .map_err(crate::error::bpi_error)?;
+    if let Some(c) = &cursor {
+        params = params
+            .with_max(c.max)
+            .with_view_at(c.view_at)
+            .with_raw_business(&c.business)
+            .map_err(crate::error::bpi_error)?;
+    }
+    let page = client
+        .historytoview()
+        .history_list(params)
+        .await
+        .map_err(crate::error::bpi_error)?;
+    let next = PlaybackCursor {
+        max: page.cursor.max,
+        view_at: page.cursor.view_at,
+        business: page.cursor.business,
+    };
+    let next_cursor = (!page.list.is_empty()
+        && next.view_at > 0
+        && !next.business.is_empty()
+        && cursor.as_ref() != Some(&next))
+    .then_some(next);
+    let mut items: Vec<_> = page
+        .list
+        .into_iter()
+        .filter_map(|row| {
+            let h = row.history;
+            let (id, url) = match h.business.as_str() {
+                "archive" if h.oid > 0 => {
+                    let id = h
+                        .bvid
+                        .clone()
+                        .and_then(non_blank)
+                        .unwrap_or_else(|| format!("av{}", h.oid));
+                    let mut url = format!("https://www.bilibili.com/video/{id}");
+                    if let Some(p) = h.page.filter(|p| *p > 1) {
+                        url.push_str(&format!("?p={p}"));
+                    }
+                    (format!("av{}", h.oid), url)
+                }
+                "pgc" => {
+                    let ep = h.epid.filter(|id| *id > 0)?;
+                    (
+                        format!("ep{ep}"),
+                        format!("https://www.bilibili.com/bangumi/play/ep{ep}"),
+                    )
+                }
+                _ => return None,
+            };
+            Some(PlaybackEntry {
+                media_id: id,
+                bvid: h.bvid,
+                aid: (h.business == "archive").then_some(h.oid),
+                cid: h.cid.filter(|id| *id > 0),
+                page_number: h.page.filter(|page| *page > 0),
+                grouped_video: match h.business.as_str() {
+                    "pgc" => row.total.is_some_and(|n| n > 1),
+                    _ => row.videos.is_some_and(|n| n > 1) || h.page.is_some_and(|n| n > 1),
+                },
+                title: row.title,
+                source_url: url,
+                cover_url: row.cover.and_then(normalize_remote_url),
+                owner_name: row.author_name.and_then(non_blank),
+                owner_mid: row.author_mid.map(|mid| mid.to_string()),
+                owner_avatar_url: row.author_face.and_then(normalize_remote_url),
+                viewed_at: row.view_at,
+                duration_seconds: row.duration.filter(|seconds| *seconds > 0),
+                play_count: None,
+            })
+        })
+        .collect();
+    load_history_play_counts(&client, &mut items).await;
+    Ok(PlaybackHistoryPage { items, next_cursor })
+}
+
+async fn load_history_play_counts(client: &BpiClient, items: &mut [PlaybackEntry]) {
+    let resources = items
+        .iter()
+        .filter_map(|item| item.aid)
+        .map(|aid| format!("{aid}:2"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(params) = FavResourceInfosParams::new(resources) else {
+        return;
+    };
+    let fav = client.fav();
+    let Ok(Ok(videos)) =
+        tokio::time::timeout(Duration::from_secs(2), fav.resource_infos(params)).await
+    else {
+        return;
+    };
+    let counts: BTreeMap<_, _> = videos
+        .into_iter()
+        .map(|v| (v.id, v.cnt_info.play))
+        .collect();
+    for item in items {
+        item.play_count = item.aid.and_then(|aid| counts.get(&aid).copied());
     }
 }
 
@@ -407,20 +593,36 @@ fn cookie_header_from_pairs(pairs: &[(String, String)]) -> BdlResult<String> {
         });
     }
 
-    Ok(pairs
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join("; "))
+    Ok(format_cookie_pairs(pairs))
 }
 
-fn parse_cookie_pairs(raw: &str) -> BTreeMap<String, String> {
-    raw.split(';')
-        .filter_map(|part| {
-            let (name, value) = part.trim().split_once('=')?;
-            Some((name.trim().to_ascii_lowercase(), value.trim().to_owned()))
-        })
-        .collect()
+fn parse_cookie_pairs(raw: &str) -> BdlResult<Vec<(String, String)>> {
+    let invalid_format = || BdlError::Account {
+        message: "Cookie 格式有误。请粘贴名称=值（用分号或换行分隔），或值为字符串的 JSON 对象。"
+            .to_owned(),
+    };
+    let entries: Vec<(String, String)> = if raw.starts_with('{') {
+        serde_json::from_str::<BTreeMap<String, String>>(raw)
+            .map_err(|_| invalid_format())?
+            .into_iter()
+            .collect()
+    } else {
+        let header = raw
+            .split_once(':')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+            .map_or(raw, |(_, value)| value);
+        parse_cookie_header(&header.lines().collect::<Vec<_>>().join("; "))
+            .map_err(|_| invalid_format())?
+    };
+    for (name, value) in &entries {
+        if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+            || value.contains(';')
+            || !value.bytes().all(|b| matches!(b, b' '..=b'~'))
+        {
+            return Err(invalid_format());
+        }
+    }
+    Ok(entries)
 }
 
 fn require_cookie(pairs: &BTreeMap<String, String>, name: &str) -> BdlResult<()> {

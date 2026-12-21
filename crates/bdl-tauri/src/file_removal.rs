@@ -1,4 +1,5 @@
 //! Exact, previewed file deletion. Queue records outlive their files, never the reverse.
+mod export_cache;
 use crate::{mobile_storage::DocumentSnapshot, state::AppState};
 use bdl_core::public_error::{ErrorCode, ErrorCondition};
 use bdl_core::{
@@ -260,18 +261,54 @@ fn stamp(path: &Path) -> BdlResult<Option<FileStamp>> {
     }))
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct CleanupResult {
+    pub removed_files: usize,
+    pub removed_bytes: u64,
+    pub unverified_exports: usize,
+}
+
+impl CleanupResult {
+    fn remove(&mut self, file: &LocalFile) -> BdlResult<()> {
+        if delete_file(file)? {
+            self.removed_files += 1;
+            self.removed_bytes += file.stamp.size;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.removed_files += other.removed_files;
+        self.removed_bytes += other.removed_bytes;
+        self.unverified_exports += other.unverified_exports;
+    }
+}
+
 /// Validate the entire cache tree before deleting anything. File deletion uses
 /// the same identity and ancestor checks as task removal.
-pub(crate) fn clear_cache_directory(root: &Path) -> BdlResult<usize> {
+pub(crate) fn clear_cache_directory(root: &Path) -> BdlResult<CleanupResult> {
     let root = absolute(root)?;
-    validate_ancestors(&root)?;
-    match fs::symlink_metadata(&root) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(file_io_error("读取缓存目录", &root, e)),
+    let (files, directories) = scan_cache_tree(&root)?;
+    let mut removed = CleanupResult::default();
+    for file in files {
+        removed.remove(&file)?;
+    }
+    for directory in directories.into_iter().rev().filter(|path| path != &root) {
+        validate_ancestors(&directory)?;
+        fs::remove_dir(&directory).map_err(|e| file_io_error("清理缓存子目录", &directory, e))?;
+    }
+    Ok(removed)
+}
+
+fn scan_cache_tree(root: &Path) -> BdlResult<(Vec<LocalFile>, Vec<PathBuf>)> {
+    validate_ancestors(root)?;
+    match fs::symlink_metadata(root) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((vec![], vec![])),
+        Err(e) => return Err(file_io_error("读取缓存目录", root, e)),
         Ok(metadata) if !metadata.is_dir() => return Err(error("缓存入口不是目录。")),
         Ok(_) => {}
     }
-    let mut pending = vec![(root.clone(), 0usize)];
+    let mut pending = vec![(root.to_owned(), 0usize)];
     let mut directories = Vec::new();
     let mut files = Vec::new();
     while let Some((directory, depth)) = pending.pop() {
@@ -290,15 +327,7 @@ pub(crate) fn clear_cache_directory(root: &Path) -> BdlResult<usize> {
             }
         }
     }
-    let mut removed = 0;
-    for file in files {
-        removed += usize::from(delete_file(&file)?);
-    }
-    for directory in directories.into_iter().rev().filter(|path| path != &root) {
-        validate_ancestors(&directory)?;
-        fs::remove_dir(&directory).map_err(|e| file_io_error("清理缓存子目录", &directory, e))?;
-    }
-    Ok(removed)
+    Ok((files, directories))
 }
 #[cfg(windows)]
 fn windows_identity(file: &fs::File) -> BdlResult<(u64, u64)> {
@@ -490,9 +519,11 @@ fn validate_part_paths(task: &DownloadTask) -> BdlResult<()> {
     }
     Ok(())
 }
-fn protected_keys(tasks: &[DownloadTask]) -> BdlResult<HashSet<String>> {
+fn protected_keys<'a>(
+    tasks: impl IntoIterator<Item = &'a DownloadTask>,
+) -> BdlResult<HashSet<String>> {
     tasks
-        .iter()
+        .into_iter()
         .flat_map(DownloadTask::file_parts)
         .flat_map(|task| {
             finished_paths(task)
@@ -742,6 +773,7 @@ impl AppState {
         self.remove_idle_task(task_id)
     }
     pub(crate) fn remove_idle_task(&self, task_id: &str) -> BdlResult<bool> {
+        self.clean_completed_export(task_id, None)?;
         let mut queue = self.queue.lock().map_err(|_| lock_error())?;
         if self
             .queue_cancellations
@@ -782,7 +814,7 @@ impl AppState {
             .collect::<Vec<_>>();
         self.persist_queue(&queue, &updated)?;
         self.invalidate_task_previews(&[task_id.to_owned()]);
-        *queue = updated;
+        *queue = updated.into();
         Ok(true)
     }
     fn task_plan(&self, tasks: &[DownloadTask], ids: &[String]) -> BdlResult<Plan> {
@@ -1022,10 +1054,10 @@ impl AppState {
             .collect::<Vec<_>>();
         self.persist_queue(&queue, &updated)?;
         self.invalidate_task_previews(&approved.task_ids);
-        *queue = updated;
+        *queue = updated.into();
         Ok(approved.task_ids)
     }
-    fn temp_roots(&self, tasks: &[DownloadTask]) -> BdlResult<Vec<PathBuf>> {
+    fn temp_roots(&self, resources: Vec<PathBuf>) -> BdlResult<Vec<PathBuf>> {
         let mut roots = vec![
             self.data_dir().join("temp"),
             self.data_dir().join("downloads"),
@@ -1033,11 +1065,7 @@ impl AppState {
         if let Some(path) = self.settings()?.download_dir {
             roots.push(PathBuf::from(path));
         }
-        roots.extend(tasks.iter().flat_map(|t| {
-            t.resources
-                .iter()
-                .filter_map(|r| r.temp_path.parent().map(Path::to_path_buf))
-        }));
+        roots.extend(resources);
         let mut seen = HashSet::new();
         let mut result = Vec::new();
         for root in roots {
@@ -1054,8 +1082,14 @@ impl AppState {
     }
     pub(crate) fn preview_temp_cleanup(&self) -> BdlResult<RemovalPreview> {
         let queue = self.queue.lock().map_err(|_| lock_error())?;
-        let roots = self.temp_roots(&queue)?;
-        let protected = protected_keys(&queue)?;
+        let resources = queue
+            .iter()
+            .flat_map(|task| &task.resources)
+            .filter_map(|resource| resource.temp_path.parent().map(Path::to_path_buf))
+            .collect();
+        let protected = protected_keys(queue.iter())?;
+        drop(queue);
+        let roots = self.temp_roots(resources)?;
         let mut plan = Plan {
             task_ids: vec![],
             files: vec![],
@@ -1073,13 +1107,13 @@ impl AppState {
         }
         self.save_preview(plan)
     }
-    pub(crate) fn cleanup_temp_files(&self, token: &str) -> BdlResult<usize> {
+    pub(crate) fn cleanup_temp_files(&self, token: &str) -> BdlResult<CleanupResult> {
         let plan = self.consume_preview(token)?;
         if !plan.task_ids.is_empty() {
             return Err(error("确认类型不匹配。"));
         }
         let queue = self.queue.lock().map_err(|_| lock_error())?;
-        let protected = protected_keys(&queue)?;
+        let protected = protected_keys(queue.iter())?;
         let candidates = plan
             .files
             .iter()
@@ -1097,9 +1131,9 @@ impl AppState {
                 return Err(error("临时文件已变化，请重新预览后清理。"));
             }
         }
-        let mut removed = 0;
+        let mut removed = CleanupResult::default();
         for file in candidates {
-            removed += usize::from(delete_file(file)?);
+            removed.remove(file)?;
         }
         Ok(removed)
     }
@@ -1109,6 +1143,11 @@ fn is_download_temp(name: &str) -> bool {
     if name.ends_with(".bdlpart") || name.ends_with(".bdl-copy.tmp") {
         return true;
     }
+    let name = if name.ends_with(".state.tmp") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    };
     let Some((base, suffix)) = name.rsplit_once('.') else {
         return false;
     };
@@ -1231,7 +1270,7 @@ mod tests {
         fn insert(&self, tasks: Vec<DownloadTask>) {
             let mut queue = self.state.queue.lock().unwrap();
             self.state.persist_queue(&queue, &tasks).unwrap();
-            *queue = tasks;
+            *queue = tasks.into();
         }
     }
     impl Drop for FixtureCleanup {
@@ -1354,11 +1393,18 @@ mod tests {
     #[derive(Clone, Default)]
     struct DocumentBackend {
         files: std::sync::Arc<std::sync::Mutex<HashMap<String, DocumentSnapshot>>>,
+        hashes: std::sync::Arc<std::sync::Mutex<HashMap<String, String>>>,
         refuse_delete: std::sync::Arc<std::sync::atomic::AtomicBool>,
         state: std::sync::Arc<std::sync::Mutex<Option<std::sync::Weak<AppState>>>>,
     }
     impl crate::mobile_storage::MobileStorageBackend for DocumentBackend {
-        fn pick_document_tree(&self) -> BdlResult<bdl_core::settings::DocumentTreeDirectory> {
+        fn document_sha256(&self, _: &str, uri: &str) -> BdlResult<Option<String>> {
+            Ok(self.hashes.lock().unwrap().get(uri).cloned())
+        }
+        fn pick_document_tree(
+            &self,
+            _: bool,
+        ) -> BdlResult<Option<bdl_core::settings::DocumentTreeDirectory>> {
             Err(error("unused"))
         }
         fn write_clipboard_text(&self, _: &str) -> BdlResult<()> {
@@ -1559,6 +1605,106 @@ mod tests {
             .await
             .unwrap();
         assert!(backend.files.lock().unwrap().is_empty());
+
+        // Reproduce keeping the exported document while removing its queue record.
+        let work = fixture.state.data_dir().join("downloads/work");
+        let batch = work.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&batch).unwrap();
+        let path = batch.join("fixture.mp4");
+        let mut completed = document_task(&fixture, "exported", uri)
+            .with_output_path(path.clone())
+            .unwrap();
+        completed.status = TaskStatus::Completed;
+        backend.files.lock().unwrap().insert(
+            uri.into(),
+            DocumentSnapshot {
+                size: 3,
+                ..snapshot
+            },
+        );
+        backend.hashes.lock().unwrap().insert(
+            uri.into(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        );
+        fs::write(&path, b"abc").unwrap();
+        fixture.insert(vec![completed.clone()]);
+        assert_eq!(
+            fixture
+                .state
+                .clean_completed_export(&completed.id, Some(&path))
+                .unwrap()
+                .removed_bytes,
+            3
+        );
+        assert!(!path.exists());
+        fs::write(&path, b"abc").unwrap();
+        fixture
+            .state
+            .stop_and_remove_task(&completed.id)
+            .await
+            .unwrap();
+        assert!(!path.exists());
+        assert!(backend.files.lock().unwrap().contains_key(uri));
+
+        // Old orphaned files are reclaimed only when the selected document has
+        // identical bytes. Pending tasks and same-size, different files survive.
+        fixture
+            .state
+            .edit_settings(|settings| {
+                settings.document_tree_output = Some(bdl_core::settings::DocumentTreeDirectory {
+                    tree_uri: "content://fixture/tree/root".into(),
+                    display_name: "fixture".into(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        fs::write(&path, b"xyz").unwrap();
+        assert_eq!(
+            fixture
+                .state
+                .clean_export_cache(None)
+                .unwrap()
+                .unverified_exports,
+            1
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"xyz");
+        fs::write(&path, b"abc").unwrap();
+        completed.status = TaskStatus::Paused;
+        fixture.insert(vec![completed]);
+        assert_eq!(
+            fixture
+                .state
+                .clean_export_cache(None)
+                .unwrap()
+                .unverified_exports,
+            0
+        );
+        assert!(path.exists());
+        fixture.insert(vec![]);
+        fixture
+            .state
+            .edit_settings(|s| {
+                s.document_tree_output = None;
+                Ok(())
+            })
+            .unwrap();
+        let pending = fixture.state.clean_export_cache(None).unwrap();
+        assert_eq!((pending.removed_bytes, pending.unverified_exports), (0, 1));
+        let cleaned = fixture
+            .state
+            .clean_export_cache(Some("content://fixture/tree/root"))
+            .unwrap();
+        assert_eq!((cleaned.removed_bytes, cleaned.unverified_exports), (3, 0));
+        assert!(
+            fixture
+                .state
+                .settings()
+                .unwrap()
+                .document_tree_output
+                .is_none()
+        );
+        assert!(!batch.exists());
+        assert!(backend.files.lock().unwrap().contains_key(uri));
     }
 
     #[test]
@@ -1653,7 +1799,8 @@ mod tests {
         fs::create_dir_all(cache.join("child")).unwrap();
         write(&cache.join("one"));
         write(&cache.join("child/two"));
-        assert_eq!(clear_cache_directory(&cache).unwrap(), 2);
+        let cleaned = clear_cache_directory(&cache).unwrap();
+        assert_eq!((cleaned.removed_files, cleaned.removed_bytes), (2, 30));
         assert!(cache.exists());
         assert!(!cache.join("child").exists());
         let cleanup = fixture.root.clone();
@@ -1884,6 +2031,8 @@ mod tests {
         let names = [
             "orphan.video.m4s.bdlpart".to_string(),
             "orphan.video.m4s.bdlpart.state".into(),
+            "orphan.video.m4s.bdlpart.state.tmp".into(),
+            format!(".bdl-{}.state.tmp", uuid::Uuid::new_v4()),
             "orphan.video.m4s.bdlpart.seg0".into(),
             format!(".bdl-{}.seg7", uuid::Uuid::new_v4()),
         ];
@@ -1895,8 +2044,12 @@ mod tests {
         let preview = fixture.state.preview_temp_cleanup().unwrap();
         assert_eq!(preview.file_count, names.len());
         assert_eq!(
-            fixture.state.cleanup_temp_files(&preview.token).unwrap(),
-            names.len()
+            fixture
+                .state
+                .cleanup_temp_files(&preview.token)
+                .unwrap()
+                .removed_bytes,
+            preview.total_bytes
         );
         assert!(unrelated.exists());
         assert!(temporary_paths(&task).iter().all(|p| p.exists()));
@@ -1910,7 +2063,14 @@ mod tests {
         let preview = fixture.state.preview_temp_cleanup().unwrap();
         assert_eq!(preview.file_count, 1);
         fixture.insert(vec![task.clone()]);
-        assert_eq!(fixture.state.cleanup_temp_files(&preview.token).unwrap(), 0);
+        assert_eq!(
+            fixture
+                .state
+                .cleanup_temp_files(&preview.token)
+                .unwrap()
+                .removed_bytes,
+            0
+        );
         assert!(task.resources[0].temp_path.exists());
         fixture.insert(vec![]);
         let preview = fixture.state.preview_temp_cleanup().unwrap();
@@ -2314,9 +2474,13 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         for full in [false, true] {
             let fixture = Fixture::new();
-            let mut settings = fixture.state.settings().unwrap();
-            settings.startup_auto_recovery = true;
-            fixture.state.update_settings(settings).unwrap();
+            fixture
+                .state
+                .edit_settings(|settings| {
+                    settings.startup_auto_recovery = true;
+                    Ok(())
+                })
+                .unwrap();
             let task = fixture.task("partial");
             fixture.insert(vec![task.clone()]);
             write(&task.output_path);

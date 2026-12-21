@@ -1,7 +1,8 @@
 import { defineStore } from 'pinia'
-import { preparationCancel, preparationConfirm, preparationDismiss, preparationList, selectionSubmitTasks, type SelectionCreateTasksRequest } from '../api/tauri'
+import { preparationSetPaused, preparationCancel, preparationConfirm, preparationDismiss, preparationList, selectionSubmitTasks, type SelectionCreateTasksRequest } from '../api/tauri'
 import type { DuplicateTaskPolicy, NormalizedSourceTree, PreparationJob } from '../api/dto'
 import { commandDiagnostic } from '../utils/commandDiagnostic'
+import { useUiStore } from './ui'
 import { useQueueStore } from './queue'
 
 export const usePreparationsStore = defineStore('preparations', {
@@ -16,7 +17,7 @@ export const usePreparationsStore = defineStore('preparations', {
     watching: false,
   }),
   getters: {
-    pending: state => state.jobs.filter(job => ['queued', 'preparing', 'awaiting_confirmation'].includes(job.status)),
+    pending: state => state.jobs.filter(job => ['queued', 'preparing', 'paused', 'awaiting_confirmation'].includes(job.status)),
   },
   actions: {
     upsert(job: PreparationJob) {
@@ -28,7 +29,9 @@ export const usePreparationsStore = defineStore('preparations', {
       this.submitting++
       try {
         const job = await selectionSubmitTasks(request, snapshot, origin)
+        if (job.status === 'completed') useUiStore().notifyQueued(job.created, job.skipped_existing)
         this.upsert(job)
+        if (job.status === 'completed') void useQueueStore().list()
         this.schedule()
         return job
       } finally { this.submitting-- }
@@ -50,23 +53,29 @@ export const usePreparationsStore = defineStore('preparations', {
       try {
         const jobs = await preparationList()
         if (generation !== this.generation) return
-        const completed = jobs.some(job => job.status === 'completed' && this.jobs.find(previous => previous.id === job.id)?.status !== 'completed')
+        const finished = jobs.filter(job => job.status === 'completed' && this.jobs.find(previous => previous.id === job.id)?.status !== 'completed')
+        const observed = finished.filter(job => this.jobs.some(previous => previous.id === job.id))
+        if (observed.length) useUiStore().notifyQueued(
+          observed.reduce((count, job) => count + job.created, 0),
+          observed.reduce((count, job) => count + job.skipped_existing, 0),
+        )
         this.jobs = jobs
         this.error = null
         this.detail = null
-        if (completed) void useQueueStore().list()
+        if (finished.length) void useQueueStore().list()
       } catch (error) {
         if (generation !== this.generation) return
         this.error = '暂时无法读取任务准备状态'
         this.detail = commandDiagnostic(error, '操作: 读取任务准备状态')
       } finally { if (generation === this.generation) this.schedule() }
     },
-    async act(id: string, action: 'cancel' | 'dismiss' | DuplicateTaskPolicy) {
+    async act(id: string, action: 'pause' | 'resume' | 'cancel' | 'dismiss' | DuplicateTaskPolicy) {
       if (this.busyIds.includes(id)) return
       this.busyIds.push(id)
       try {
         this.generation++
-        if (action === 'cancel') await preparationCancel(id)
+        if (action === 'pause' || action === 'resume') await preparationSetPaused(id, action === 'pause')
+        else if (action === 'cancel') await preparationCancel(id)
         else if (action === 'dismiss') await preparationDismiss(id)
         else await preparationConfirm(id, action)
         await this.load()

@@ -2,15 +2,18 @@
 import { computed } from 'vue';
 import { useUiStore } from '../../stores/ui';
 import UiButton from '../../ui/Button.vue';
-import UiIconButton from '../../ui/IconButton.vue';
+import SettingsDuplicateNaming from './SettingsDuplicateNaming.vue';
 import UiSelect from '../../ui/Select.vue';
 import NamingTemplatePicker from '../../ui/NamingTemplatePicker.vue';
 import SettingsCard from './SettingsCard.vue';
-import { duplicateNamingOptions } from './settingsCatalog';
 import type { SettingsForm } from './useSettingsForm';
 const { form } = defineProps<{ form: SettingsForm }>();
-const { settings, settingsNamingTemplate, settingsDuplicateNamingStrategy, settingsDuplicateDescription } = form;
+const { settings, settingsNamingTemplate } = form;
 const ui = useUiStore();
+const defaultPreset = computed({
+  get: () => settings.draft.selected_download_preset || 'none',
+  set: (id: string) => { settings.draft.selected_download_preset = id === 'none' ? '' : id; },
+});
 const disabled = computed(() => settings.loading || settings.saving);
 </script>
 
@@ -18,9 +21,9 @@ const disabled = computed(() => settings.loading || settings.saving);
   <SettingsCard title="默认选项">
     <div class="output-default-row">
       <UiSelect
-        v-model="settings.draft.selected_download_preset"
+        v-model="defaultPreset"
         label="下载预设"
-        :options="settings.draft.download_presets.map((preset) => ({ label: preset.name, value: preset.id }))"
+        :options="[{ label: '不使用预设', value: 'none' }, ...settings.draft.download_presets.map((preset) => ({ label: preset.name, value: preset.id }))]"
         :disabled="disabled"
       />
       <UiButton
@@ -48,20 +51,7 @@ const disabled = computed(() => settings.loading || settings.saving);
         >
       </template>
     </NamingTemplatePicker>
-    <div class="output-default-row">
-      <UiSelect
-        v-model="settingsDuplicateNamingStrategy"
-        label="重名处理"
-        :options="duplicateNamingOptions"
-        :disabled="disabled"
-      />
-      <UPopover>
-        <UiIconButton icon="?" label="重名处理说明" />
-        <template #content
-          ><p class="max-w-72 m-0 p-3 text-xs text-(--color-muted)">{{ settingsDuplicateDescription }}</p></template
-        >
-      </UPopover>
-    </div>
+    <SettingsDuplicateNaming :form="form" />
   </SettingsCard>
 </template>
 

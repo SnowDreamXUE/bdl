@@ -64,6 +64,7 @@ pub struct ResolvedCheeseDashStream {
     pub backup_urls: Vec<String>,
     pub bandwidth: Option<u64>,
     pub codecs: String,
+    pub details: crate::model::StreamDetails,
 }
 
 #[async_trait]
@@ -168,6 +169,7 @@ where
 
         Ok(NormalizedSourceTree {
             source: SourceSummary {
+                cover_url: None,
                 id: SourceId(source_key.clone()),
                 kind: SourceKind::Cheese,
                 input: input_override.unwrap_or_else(|| {
@@ -179,6 +181,8 @@ where
                 has_more: page_state.has_more,
             },
             groups: vec![NormalizedGroup {
+                section_count: None,
+                section_cover_url: None,
                 id: GroupId(format!("group:{source_key}")),
                 kind: "cheese".to_owned(),
                 title,
@@ -438,6 +442,12 @@ impl From<DashTrack> for ResolvedCheeseDashStream {
             backup_urls: stream.backup_url,
             bandwidth: Some(u64::from(stream.bandwidth)),
             codecs: stream.codecs,
+            details: crate::model::StreamDetails {
+                width: Some(stream.width),
+                height: Some(stream.height),
+                frame_rate: Some(stream.frame_rate),
+                size: Some(stream.size),
+            },
         }
     }
 }
@@ -477,12 +487,15 @@ fn map_episode_item(
     let item_key = format!("{source_key}:{}", episode.ep_id);
 
     NormalizedItem {
+        statistics: None,
+        list_structure: None,
         episode_number: Some(episode.index as usize).filter(|n| *n > 0),
         collection: None,
         nfo_metadata: Default::default(),
         id: ItemId(format!("item:{item_key}")),
         title: episode.title.clone(),
         owner_name,
+        owner_avatar_url: None,
         owner_mid: None,
         publish_date: episode.publish_date,
         cover_url: cover_url.clone(),
@@ -543,6 +556,7 @@ fn map_stream(
             .unwrap_or(StreamQuality::Best),
         codec: stream_codec(&stream.codecs),
         bandwidth: stream.bandwidth,
+        details: stream.details,
         urls,
         headers: default_stream_headers(),
         acquired_at,

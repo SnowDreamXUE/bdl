@@ -6,11 +6,15 @@ export const settingsSections = [
   { id: 'settings-tasks', mobilePage: 'tasks', label: '速度与续传', group: '下载', icon: 'i-tabler-gauge' },
   { id: 'settings-media', mobilePage: 'media', label: '画质与编码', group: '下载', icon: 'i-tabler-adjustments' },
   { id: 'settings-presets', mobilePage: 'presets', label: '预设管理', group: '下载', icon: 'i-tabler-list-details' },
-  { id: 'settings-links', mobilePage: 'links', label: '链接与解析', group: '应用', icon: 'i-tabler-link' },
-  { id: 'settings-network', mobilePage: 'network', label: '下载代理', group: '应用', icon: 'i-tabler-world' },
+  { id: 'settings-network', mobilePage: 'network', label: '代理', group: '下载', icon: 'i-tabler-world' },
+  { id: 'settings-links', mobilePage: 'links', label: '请求间隔与剪贴板', group: '应用', icon: 'i-tabler-clock' },
   { id: 'settings-maintenance', mobilePage: 'storage', label: '存储与诊断', group: '应用', icon: 'i-tabler-database' },
   { id: 'settings-update', mobilePage: 'update', label: '应用更新', group: '应用', icon: 'i-tabler-refresh' },
 ] as const satisfies readonly SettingsSection[];
+
+export function visibleSettingsSections(supportsUpdates: boolean) {
+  return supportsUpdates ? settingsSections : settingsSections.filter((section) => section.id !== 'settings-update');
+}
 
 const options = <T extends readonly SelectOption[]>(items: T): T => items;
 
@@ -36,6 +40,7 @@ export const globalSpeedLimitOptions = options([
 ]);
 export const taskStartIntervalOptions = options([
   { label: '1 秒', value: '1' },
+  { label: '3 秒', value: '3' },
   { label: '5 秒', value: '5' },
   { label: '10 秒', value: '10' },
   { label: '自定义', value: 'custom' },
@@ -43,12 +48,12 @@ export const taskStartIntervalOptions = options([
 export const retryCountOptions = options([
   { label: '0', value: '0' },
   { label: '1', value: '1' },
+  { label: '2', value: '2' },
   { label: '3', value: '3' },
+  { label: '4', value: '4' },
   { label: '5', value: '5' },
 ]);
-export const videoQualityOptions = options([
-  { label: '最佳可用', value: 'best' },
-  { label: '仅 SDR', value: 'sdr' },
+export const videoQualityLevels = options([
   { label: '8K', value: '127' },
   { label: '杜比视界', value: '126' },
   { label: 'HDR', value: '125' },
@@ -61,7 +66,10 @@ export const videoQualityOptions = options([
   { label: '480P', value: '32' },
   { label: '360P', value: '16' },
 ]);
-export const videoQualityLevels = videoQualityOptions.filter((option) => !['best', 'sdr'].includes(option.value));
+export const videoQualityOptions = options([
+  { label: '最佳可用', value: 'best' },
+  ...videoQualityLevels,
+]);
 export const audioQualityOptions = options([
   { label: '最佳可用', value: 'best' },
   { label: 'Hi-Res 无损', value: '30251' },

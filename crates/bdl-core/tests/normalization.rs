@@ -11,6 +11,7 @@ use serde_json::json;
 fn normalized_source_tree_serializes_stable_shape() {
     let tree = NormalizedSourceTree {
         source: SourceSummary {
+            cover_url: None,
             id: SourceId::from("src_1"),
             kind: SourceKind::Video,
             input: "BV1xx411c7mD".into(),
@@ -20,16 +21,21 @@ fn normalized_source_tree_serializes_stable_shape() {
             has_more: true,
         },
         groups: vec![NormalizedGroup {
+            section_count: None,
+            section_cover_url: None,
             id: GroupId::from("grp_1"),
             kind: "video".into(),
             title: "Example".into(),
             items: vec![NormalizedItem {
+                statistics: None,
+                list_structure: None,
                 episode_number: None,
                 collection: None,
                 nfo_metadata: Default::default(),
                 id: ItemId::from("item_1"),
                 title: "Example".into(),
                 owner_name: Some("owner".into()),
+                owner_avatar_url: None,
                 owner_mid: Some(42),
                 publish_date: Some("2026-07-08".into()),
                 cover_url: None,
@@ -48,6 +54,12 @@ fn normalized_source_tree_serializes_stable_shape() {
                             quality: StreamQuality::Quality(720),
                             codec: StreamCodec::Hevc,
                             bandwidth: Some(4_000_000),
+                            details: bdl_core::model::StreamDetails {
+                                width: Some(1280),
+                                height: Some(720),
+                                frame_rate: Some("30000/1001".into()),
+                                size: Some(15_000_000),
+                            },
                             urls: vec!["https://example.test/video.m4s".into()],
                             headers: vec![HeaderPair {
                                 name: "referer".into(),
@@ -64,6 +76,7 @@ fn normalized_source_tree_serializes_stable_shape() {
                             quality: StreamQuality::Best,
                             codec: StreamCodec::Auto,
                             bandwidth: None,
+                            details: Default::default(),
                             urls: vec!["https://example.test/audio.m4s".into()],
                             headers: vec![],
                             acquired_at: Utc
@@ -137,6 +150,10 @@ fn normalized_source_tree_serializes_stable_shape() {
                                             },
                                             "codec": "hevc",
                                             "bandwidth": 4000000,
+                                            "details": {
+                                                "width": 1280, "height": 720,
+                                                "frame_rate": "30000/1001", "size": 15000000
+                                            },
                                             "urls": ["https://example.test/video.m4s"],
                                             "headers": [
                                                 {
@@ -154,6 +171,10 @@ fn normalized_source_tree_serializes_stable_shape() {
                                             },
                                             "codec": "auto",
                                             "bandwidth": null,
+                                            "details": {
+                                                "width": null, "height": null,
+                                                "frame_rate": null, "size": null
+                                            },
                                             "urls": ["https://example.test/audio.m4s"],
                                             "headers": [],
                                             "acquired_at": "2026-07-09T08:31:00Z"

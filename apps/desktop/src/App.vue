@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { useAccountStore } from './shared/stores/account'
 import { useQueueStore } from './shared/stores/queue'
+import { useParseStore } from './shared/stores/parse'
 import { useLibraryStore } from './shared/stores/library'
 import { useSettingsStore } from './shared/stores/settings'
 import { useThemeStore } from './shared/stores/theme'
@@ -12,15 +13,13 @@ import { useUiStore, type AppTab } from './shared/stores/ui'
 import { mobilePrepareNotifications, mobileSaveImageToGallery, openExternalUrl } from './shared/api/tauri'
 import { isAndroidPlatform, isMobilePlatform } from './shared/platform/environment'
 import UiButton from './shared/ui/Button.vue'
-import AppDesktop from './desktop/app/AppDesktop.vue'
-import AppMobile from './mobile/app/AppMobile.vue'
+import AppShell from './app/AppShell.vue'
 import AppWorkspace from './app/AppWorkspace.vue'
 import UiDialog from './shared/ui/Dialog.vue'
 import UiEnvironmentHealthPanel from './shared/ui/EnvironmentHealthPanel.vue'
 import UiTabs from './shared/ui/Tabs.vue'
 import UiTextarea from './shared/ui/Textarea.vue'
 import ClipboardMonitor from './shared/ui/ClipboardMonitor.vue'
-import UiToastHost from './shared/ui/ToastHost.vue'
 import UsageNotice from './shared/ui/UsageNotice.vue'
 
 const ui = useUiStore()
@@ -182,7 +181,7 @@ const initializeApp = async () => {
 
   if (recovery.auto_recovery_enabled) {
     await queue.resumeStartupRecovery()
-    queue.setNotice(`已自动恢复 ${recovery.task_ids.length} 个任务`, 'success')
+    ui.pushToast(`已自动恢复 ${recovery.task_ids.length} 个任务`, 'success')
     return
   }
 
@@ -222,8 +221,15 @@ const preventNativeContextMenu = (event: MouseEvent) => {
   event.preventDefault()
 }
 
+const reportPageLoadFailure = () => {
+  ui.pushToast('页面资源加载失败，请重新打开 BDL。', 'danger')
+}
+
 onMounted(() => {
-  void initializeApp()
+  void initializeApp().catch(() => {
+    if (!appUnmounted) ui.pushToast('应用初始化未完成，请重新打开 BDL。', 'danger')
+  })
+  window.addEventListener('vite:preloadError', reportPageLoadFailure)
   window.addEventListener('keydown', handleAppShortcut)
   document.addEventListener('contextmenu', preventNativeContextMenu)
 })
@@ -231,14 +237,21 @@ onMounted(() => {
 onBeforeUnmount(() => {
   appUnmounted = true
   unlistenExternalSettings?.()
+  window.removeEventListener('vite:preloadError', reportPageLoadFailure)
   window.removeEventListener('keydown', handleAppShortcut)
   document.removeEventListener('contextmenu', preventNativeContextMenu)
   theme.dispose()
 })
 
 watch(loginDialogOpen, (open) => {
-  if (!open) account.resetQrLogin()
+  account.cookieError = ''
+  if (!open) {
+    cookieText.value = ''
+    account.resetQrLogin()
+  }
 })
+
+watch(cookieText, () => { account.cookieError = '' })
 
 watch(startupRecoveryDialogOpen, (open, previous) => {
   if (!open && previous && startupRecoveryCount.value > 0 && !queue.startupRecoveryDismissed) {
@@ -258,9 +271,12 @@ watch(
 )
 
 watch(
-  () => account.profile.mid,
-  (mid, previousMid) => {
-    if (mid !== previousMid) library.clear()
+  [() => account.profile.mid, () => account.profile.logged_in],
+  (_, [, wasLoggedIn]) => {
+    library.clear()
+    const parse = useParseStore()
+    parse.resetSourceCache()
+    if (wasLoggedIn && parse.activeSource) void parse.clearWorkspace('account_changed')
   },
 )
 
@@ -276,9 +292,9 @@ watch(
 
 <template>
   <UApp>
-    <component :is="isMobile ? AppMobile : AppDesktop">
+    <AppShell :mobile="isMobile">
       <AppWorkspace :mobile="isMobile" />
-    </component>
+    </AppShell>
       <UiDialog v-model="loginDialogOpen" title="登录" :dismissible="false">
         <UiTabs
           v-model="loginMode"
@@ -338,10 +354,47 @@ watch(
             {{ account.qrMessage || (account.qrLoading ? '正在生成二维码' : '使用哔哩哔哩 App 扫码，并在手机上确认登录。') }}
           </p>
         </div>
-        <UiTextarea v-else v-model="cookieText" label="Cookie" placeholder="SESSDATA=..." />
+        <div v-else class="grid gap-3">
+          <UiTextarea
+            v-model="cookieText"
+            label="B 站登录 Cookie"
+            placeholder="粘贴从浏览器复制的内容"
+            :error="account.cookieError || undefined"
+            :rows="4"
+          />
+          <p class="text-(length:--font-12) text-muted">Cookie 包含你的 B 站账号登录凭证，请勿分享给他人。</p>
+          <details class="text-(length:--font-13)">
+            <summary class="cursor-pointer py-1 font-medium">使用帮助</summary>
+            <ol class="mt-2 list-decimal space-y-3 ps-5 leading-relaxed">
+              <li>
+                <strong class="font-medium">必填字段</strong>
+                <p><code>SESSDATA</code> 和 <code>bili_jct</code> 都必须有值。其他字段可以保留。</p>
+              </li>
+              <li>
+                <strong class="font-medium">支持的格式</strong>
+                <ul class="mt-1 list-disc space-y-1.5 ps-5">
+                  <li>
+                    <strong>字符串</strong>（<code>SESSDATA=abc; bili_jct=xyz</code>）
+                  </li>
+                  <li>
+                    <strong>键值对</strong>（<span class="inline-block align-top"><code>SESSDATA=abc<br />bili_jct=xyz</code>）</span>
+                  </li>
+                  <li>
+                    <strong>JSON</strong>（<code>{"SESSDATA":"abc",<wbr />"bili_jct":"xyz"}</code>）
+                  </li>
+                </ul>
+              </li>
+              <li>
+                <strong class="font-medium">如何获取</strong>
+                <p>在电脑浏览器登录 B 站，右键页面选择「检查」。打开「网络」（Network）并刷新页面，点开类型为 <code>document</code> 的网页请求。</p>
+                <p>在「标头」（Headers）→「请求标头」中找到 <code>Cookie</code>，复制这一行，粘贴到上方输入框。</p>
+              </li>
+            </ol>
+          </details>
+        </div>
         <template #footer>
           <UiButton variant="secondary" @click="loginDialogOpen = false">取消</UiButton>
-          <UiButton v-if="loginMode === 'cookie'" :disabled="cookieSaveDisabled" @click="saveCookieLogin">保存</UiButton>
+          <UiButton v-if="loginMode === 'cookie'" :disabled="cookieSaveDisabled" @click="saveCookieLogin">{{ account.saving ? '正在导入…' : '导入 Cookie' }}</UiButton>
         </template>
       </UiDialog>
 
@@ -388,7 +441,6 @@ watch(
         </template>
       </UiDialog>
 
-      <UiToastHost />
       <ClipboardMonitor />
   </UApp>
 </template>

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, Utc};
@@ -49,6 +50,25 @@ pub struct CompletedRecord {
     pub container: String,
     pub error_summary: Option<String>,
     pub completed_at: String,
+}
+
+/// A running preparation journals each committed item. A full snapshot replaces
+/// the journal when the user pauses, cancels or finishes the preparation.
+pub enum PreparationWrite {
+    Batch {
+        processed: usize,
+        skipped_existing: usize,
+    },
+    Snapshot {
+        status: &'static str,
+        record: serde_json::Value,
+    },
+}
+
+pub struct PreparationBatch {
+    pub processed: usize,
+    pub skipped_existing: usize,
+    pub task_ids: Vec<String>,
 }
 
 impl TaskStorage {
@@ -106,6 +126,7 @@ impl TaskStorage {
             "INSERT INTO task_preparations (id, status, record, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET status=excluded.status, record=excluded.record, updated_at=excluded.updated_at",
             params![id, status, serde_json::to_string(record)?, Utc::now().to_rfc3339()],
         )?;
+        tx.execute("DELETE FROM task_preparation_batches WHERE job_id=?1", [id])?;
         prune_preparation_records(tx)?;
         Ok(())
     }
@@ -116,6 +137,23 @@ impl TaskStorage {
             .prepare("SELECT record FROM task_preparations ORDER BY updated_at DESC")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    pub fn preparation_batches(&self, id: &str) -> BdlResult<Vec<PreparationBatch>> {
+        let mut query = self.conn.prepare(
+            "SELECT processed, skipped_existing, task_ids FROM task_preparation_batches
+             WHERE job_id=?1 ORDER BY processed",
+        )?;
+        let mut rows = query.query([id])?;
+        let mut batches = Vec::new();
+        while let Some(row) = rows.next()? {
+            batches.push(PreparationBatch {
+                processed: row.get(0)?,
+                skipped_existing: row.get(1)?,
+                task_ids: serde_json::from_str(&row.get::<_, String>(2)?)?,
+            });
+        }
+        Ok(batches)
     }
 
     pub fn delete_preparation_record(&mut self, id: &str) -> BdlResult<()> {
@@ -240,6 +278,34 @@ impl TaskStorage {
         self.transact_queue_changes(previous, next, |_| Ok(()))
     }
 
+    pub fn apply_manual_retry(
+        &mut self,
+        previous: &[DownloadTask],
+        next: &[DownloadTask],
+        retried: &[DownloadTask],
+    ) -> BdlResult<()> {
+        self.transact_queue_changes(previous, next, |tx| {
+            let mut reset =
+                tx.prepare("UPDATE tasks SET auto_refresh_attempts = 0 WHERE id = ?1")?;
+            for task in retried {
+                reset.execute([&task.id])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn reserve_url_refresh(&self, task_id: &str, limit: u8) -> BdlResult<Option<u8>> {
+        Ok(self
+            .conn
+            .query_row(
+                "UPDATE tasks SET auto_refresh_attempts = auto_refresh_attempts + 1
+             WHERE id = ?1 AND auto_refresh_attempts < ?2 RETURNING auto_refresh_attempts",
+                params![task_id, limit],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn apply_queue_failure(
         &mut self,
         previous: &[DownloadTask],
@@ -262,16 +328,24 @@ impl TaskStorage {
         })
     }
 
-    pub fn apply_queue_preparation(
+    pub fn append_prepared_tasks(
         &mut self,
-        previous: &[DownloadTask],
-        next: &[DownloadTask],
+        inserted: &[DownloadTask],
         id: &str,
-        status: &str,
-        record: &serde_json::Value,
+        write: PreparationWrite,
     ) -> BdlResult<()> {
-        self.transact_queue_changes(previous, next, |tx| {
-            Self::write_preparation_record(tx, id, status, record)
+        self.transact_queue_changes(&[], inserted, |tx| match write {
+            PreparationWrite::Batch { processed, skipped_existing } => {
+                let ids: Vec<_> = inserted.iter().map(|task| &task.id).collect();
+                tx.execute(
+                    "INSERT INTO task_preparation_batches (job_id, processed, skipped_existing, task_ids)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, processed, skipped_existing, serde_json::to_string(&ids)?],
+                )?;
+                Ok(())
+            }
+            PreparationWrite::Snapshot { status, record } =>
+                Self::write_preparation_record(tx, id, status, &record),
         })
     }
 
@@ -383,7 +457,8 @@ impl TaskStorage {
     }
 
     pub fn load_tasks(&self) -> BdlResult<Vec<DownloadTask>> {
-        let mut stmt = self.conn.prepare(
+        let tx = self.conn.unchecked_transaction()?;
+        let mut stmt = tx.prepare(
             "SELECT id, title, source_id, status, output_path, export_target, refresh_intent, media_selection, scheduled_at, speed_limit_bytes_per_second FROM tasks ORDER BY sort_order, rowid",
         )?;
         let task_rows = stmt.query_map([], |row| {
@@ -401,10 +476,11 @@ impl TaskStorage {
             })
         })?;
 
+        let mut resources_by_task = Self::load_resources(&tx)?;
         let mut tasks = Vec::new();
         for task_row in task_rows {
             let task_row = task_row?;
-            let resources = self.load_resources(&task_row.id)?;
+            let resources = resources_by_task.remove(&task_row.id).unwrap_or_default();
             tasks.push(DownloadTask {
                 id: task_row.id,
                 title: task_row.title,
@@ -435,6 +511,8 @@ impl TaskStorage {
             });
         }
 
+        drop(stmt);
+        tx.commit()?;
         Ok(tasks)
     }
 
@@ -625,15 +703,15 @@ impl TaskStorage {
         Ok(logs)
     }
 
-    fn load_resources(&self, task_id: &str) -> BdlResult<Vec<DownloadResource>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, kind, intent, current_urls, headers, target_path, temp_path, status
+    fn load_resources(conn: &Connection) -> BdlResult<HashMap<String, Vec<DownloadResource>>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, intent, current_urls, headers, target_path, temp_path, status, task_id
              FROM resources
-             WHERE task_id = ?1
-             ORDER BY sort_order, rowid",
+             ORDER BY task_id, sort_order, rowid",
         )?;
-        let resource_rows = stmt.query_map([task_id], |row| {
+        let resource_rows = stmt.query_map([], |row| {
             Ok(ResourceRow {
+                task_id: row.get(8)?,
                 id: row.get(0)?,
                 kind_json: row.get(1)?,
                 intent_json: row.get(2)?,
@@ -645,19 +723,22 @@ impl TaskStorage {
             })
         })?;
 
-        let mut resources = Vec::new();
+        let mut resources = HashMap::<String, Vec<DownloadResource>>::new();
         for resource_row in resource_rows {
             let resource_row = resource_row?;
-            resources.push(DownloadResource {
-                id: resource_row.id,
-                kind: deserialize_json(&resource_row.kind_json)?,
-                intent: deserialize_json(&resource_row.intent_json)?,
-                current_urls: deserialize_json(&resource_row.current_urls_json)?,
-                headers: deserialize_json(&resource_row.headers_json)?,
-                target_path: PathBuf::from(resource_row.target_path),
-                temp_path: PathBuf::from(resource_row.temp_path),
-                status: deserialize_json(&resource_row.status_json)?,
-            });
+            resources
+                .entry(resource_row.task_id)
+                .or_default()
+                .push(DownloadResource {
+                    id: resource_row.id,
+                    kind: deserialize_json(&resource_row.kind_json)?,
+                    intent: deserialize_json(&resource_row.intent_json)?,
+                    current_urls: deserialize_json(&resource_row.current_urls_json)?,
+                    headers: deserialize_json(&resource_row.headers_json)?,
+                    target_path: PathBuf::from(resource_row.target_path),
+                    temp_path: PathBuf::from(resource_row.temp_path),
+                    status: deserialize_json(&resource_row.status_json)?,
+                });
         }
 
         Ok(resources)
@@ -764,6 +845,7 @@ struct TaskRow {
 }
 
 struct ResourceRow {
+    task_id: String,
     id: String,
     kind_json: String,
     intent_json: String,
@@ -796,6 +878,7 @@ fn run_migrations(conn: &Connection) -> BdlResult<()> {
             media_selection TEXT NOT NULL DEFAULT '{"video_quality":"unknown","audio_quality":"unknown","video_codec":"unknown","container":"unknown"}',
             scheduled_at TEXT,
             speed_limit_bytes_per_second INTEGER,
+            auto_refresh_attempts INTEGER NOT NULL DEFAULT 0,
             sort_order INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -866,6 +949,14 @@ fn run_migrations(conn: &Connection) -> BdlResult<()> {
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS task_preparation_batches (
+            job_id TEXT NOT NULL REFERENCES task_preparations(id) ON DELETE CASCADE,
+            processed INTEGER NOT NULL,
+            skipped_existing INTEGER NOT NULL,
+            task_ids TEXT NOT NULL,
+            PRIMARY KEY (job_id, processed)
+        );
+
         CREATE TABLE IF NOT EXISTS account_summary (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             summary TEXT NOT NULL,
@@ -886,6 +977,25 @@ fn run_migrations(conn: &Connection) -> BdlResult<()> {
         "media_selection",
         "media_selection TEXT NOT NULL DEFAULT '{\"video_quality\":\"unknown\",\"audio_quality\":\"unknown\",\"video_codec\":\"unknown\",\"container\":\"unknown\"}'",
     )?;
+    if !column_exists(conn, "tasks", "auto_refresh_attempts")? {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE tasks ADD COLUMN auto_refresh_attempts INTEGER NOT NULL DEFAULT 0;
+             WITH markers AS (
+                 SELECT task_id, id, MAX(CASE WHEN message = '重试任务' THEN id ELSE 0 END)
+                        OVER (PARTITION BY task_id) AS last_retry
+                 FROM task_logs
+                 WHERE message IN ('重试任务', '自动刷新过期链接')
+                    OR message LIKE '自动刷新过期链接（%'
+             ), budgets AS (
+                 SELECT task_id, COUNT(*) AS attempts FROM markers
+                 WHERE id > last_retry GROUP BY task_id
+             )
+             UPDATE tasks SET auto_refresh_attempts = budgets.attempts
+             FROM budgets WHERE tasks.id = budgets.task_id;",
+        )?;
+        tx.commit()?;
+    }
     add_column_if_missing(conn, "tasks", "export_target", "export_target TEXT")?;
     add_column_if_missing(conn, "tasks", "refresh_intent", "refresh_intent TEXT")?;
     add_column_if_missing(conn, "tasks", "scheduled_at", "scheduled_at TEXT")?;

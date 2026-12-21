@@ -3,14 +3,15 @@ import { defineStore } from 'pinia'
 export type ThemePreference = 'system' | 'light' | 'dark'
 export type EffectiveTheme = Exclude<ThemePreference, 'system'>
 
+export const themeOptions = [
+  { value: 'system', label: '跟随系统', icon: 'i-tabler-device-desktop' },
+  { value: 'light', label: '浅色', icon: 'i-tabler-sun' },
+  { value: 'dark', label: '深色', icon: 'i-tabler-moon' },
+] as const
+
 import { useSettingsStore } from './settings'
 
-type SystemThemeSubscription = {
-  query: MediaQueryList
-  listener: (event: MediaQueryListEvent) => void
-}
-
-const systemThemeSubscriptions = new WeakMap<object, SystemThemeSubscription>()
+const systemThemeQueries = new WeakMap<object, MediaQueryList>()
 
 export const parseThemePreference = (value: string | null): ThemePreference => {
   return value === 'light' || value === 'dark' || value === 'system' ? value : 'system'
@@ -41,9 +42,6 @@ export const useThemeStore = defineStore('theme', {
       }
       return labels[state.preference]
     },
-    icon(): string {
-      return this.effectiveTheme === 'dark' ? 'moon' : 'sun'
-    },
   },
   actions: {
     initialize() {
@@ -57,23 +55,20 @@ export const useThemeStore = defineStore('theme', {
       this.apply()
 
       if (systemThemeQuery) {
-        const systemThemeListener = (event: MediaQueryListEvent) => {
+        // Each store owns its own matchMedia result.
+        systemThemeQuery.onchange = (event) => {
           this.systemDark = event.matches
           if (this.preference === 'system') this.apply()
         }
-        systemThemeQuery.addEventListener('change', systemThemeListener)
-        systemThemeSubscriptions.set(this, {
-          query: systemThemeQuery,
-          listener: systemThemeListener,
-        })
+        systemThemeQueries.set(this, systemThemeQuery)
       }
       this.initialized = true
     },
     dispose() {
-      const subscription = systemThemeSubscriptions.get(this)
-      if (subscription) {
-        subscription.query.removeEventListener('change', subscription.listener)
-        systemThemeSubscriptions.delete(this)
+      const query = systemThemeQueries.get(this)
+      if (query) {
+        query.onchange = null
+        systemThemeQueries.delete(this)
       }
       this.initialized = false
     },

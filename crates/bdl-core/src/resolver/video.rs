@@ -50,6 +50,7 @@ impl VideoInputId {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedVideo {
+    pub statistics: Option<crate::model::VideoStatistics>,
     pub collection: Option<crate::model::VideoCollection>,
     pub nfo_metadata: crate::nfo::NfoMetadata,
     pub aid: u64,
@@ -57,14 +58,16 @@ pub struct ResolvedVideo {
     pub default_cid: u64,
     pub title: String,
     pub owner_name: Option<String>,
+    pub owner_avatar_url: Option<String>,
     pub owner_mid: Option<u64>,
     pub publish_date: Option<String>,
     pub cover_url: Option<String>,
     pub pages: Vec<ResolvedVideoPage>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoCollectionRef {
+    pub sections: Vec<super::collection::CollectionSection>,
     pub mid: u64,
     pub season_id: u64,
 }
@@ -90,6 +93,7 @@ pub struct ResolvedDashStream {
     pub backup_urls: Vec<String>,
     pub bandwidth: Option<u64>,
     pub codecs: String,
+    pub details: crate::model::StreamDetails,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -259,12 +263,15 @@ where
         }
 
         let item = NormalizedItem {
+            statistics: video.statistics,
+            list_structure: None,
             episode_number: None,
             collection: video.collection.clone(),
             nfo_metadata: video.nfo_metadata.clone(),
             id: ItemId(format!("item:{canonical_key}")),
             title: video.title.clone(),
             owner_name: video.owner_name.clone(),
+            owner_avatar_url: video.owner_avatar_url,
             owner_mid: video.owner_mid,
             publish_date: video.publish_date.clone(),
             cover_url: video.cover_url.clone(),
@@ -274,6 +281,7 @@ where
 
         Ok(NormalizedSourceTree {
             source: SourceSummary {
+                cover_url: None,
                 id: SourceId(format!("video:{input_label}")),
                 kind: SourceKind::Video,
                 input: input_label,
@@ -283,6 +291,8 @@ where
                 has_more: false,
             },
             groups: vec![NormalizedGroup {
+                section_count: None,
+                section_cover_url: None,
                 id: GroupId(format!("group:{canonical_key}")),
                 kind: "video".to_owned(),
                 title: video.title,
@@ -439,6 +449,7 @@ impl VideoViewResponse {
             .map(|owner| owner.mid)
             .filter(|mid| *mid > 0);
         let video = ResolvedVideo {
+            statistics: data.stat,
             collection: data
                 .ugc_season
                 .as_ref()
@@ -453,6 +464,7 @@ impl VideoViewResponse {
             default_cid: data.cid,
             title: data.title,
             owner_name,
+            owner_avatar_url: data.owner.and_then(|owner| owner.face).and_then(non_empty),
             owner_mid,
             publish_date: (data.pubdate > 0)
                 .then_some(data.pubdate)
@@ -472,6 +484,7 @@ impl VideoViewResponse {
         Ok(VideoViewSnapshot {
             video,
             collection_hint: data.ugc_season.map(|season| VideoCollectionRef {
+                sections: season.sections,
                 mid: season.mid,
                 season_id: season.id,
             }),
@@ -481,6 +494,7 @@ impl VideoViewResponse {
 
 #[derive(Debug, Deserialize)]
 struct VideoViewData {
+    stat: Option<crate::model::VideoStatistics>,
     #[serde(default)]
     desc: String,
     #[serde(default)]
@@ -502,6 +516,8 @@ struct VideoViewData {
 
 #[derive(Debug, Deserialize)]
 struct VideoViewOwner {
+    #[serde(default)]
+    face: Option<String>,
     mid: u64,
     #[serde(default)]
     name: String,
@@ -518,6 +534,8 @@ struct VideoViewPage {
 
 #[derive(Debug, Deserialize)]
 struct VideoCollectionHintSeason {
+    cover: Option<String>,
+    ep_count: Option<usize>,
     id: u64,
     mid: u64,
     #[serde(default)]
@@ -540,6 +558,15 @@ impl VideoCollectionHintSeason {
             .enumerate()
             .find(|(_, (_, episode_aid))| *episode_aid == aid && aid > 0);
         crate::model::VideoCollection {
+            cover_url: self.cover.clone().and_then(non_empty),
+            section_cover_url: position.and_then(|(_, (section, _))| section.cover_url()),
+            section_episode_count: position.map(|(_, (section, _))| section.episodes.len()),
+            episode: None,
+            episode_count: self.ep_count.or_else(|| {
+                let count = self.sections.iter().map(|s| s.episodes.len()).sum();
+                (count > 0).then_some(count)
+            }),
+            section_count: Some(self.sections.len()),
             season_id: self.id,
             title: self.title.trim().to_owned(),
             section: position
@@ -608,6 +635,12 @@ impl From<DashStream> for ResolvedDashStream {
             backup_urls: stream.backup_url,
             bandwidth: Some(stream.bandwidth),
             codecs: stream.codecs,
+            details: crate::model::StreamDetails {
+                width: stream.width,
+                height: stream.height,
+                frame_rate: stream.frame_rate,
+                size: stream.size,
+            },
         }
     }
 }
@@ -797,6 +830,7 @@ fn map_stream(
             .unwrap_or(StreamQuality::Best),
         codec: stream_codec(&stream.codecs),
         bandwidth: stream.bandwidth,
+        details: stream.details,
         urls,
         headers: default_stream_headers(),
         acquired_at,
@@ -847,7 +881,7 @@ fn non_empty(value: String) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{VideoCollectionRef, VideoViewResponse};
+    use super::VideoViewResponse;
 
     #[test]
     fn media_preferences_request_all_supported_video_formats() {
@@ -868,9 +902,10 @@ mod tests {
     #[test]
     fn media_preferences_collects_dolby_and_flac_tracks() {
         let track = |id| serde_json::json!({"id": id, "baseUrl": "https://example.invalid/track", "backupUrl": [], "bandwidth": 1000, "mimeType": "audio/mp4", "codecs": "mp4a"});
+        let video = serde_json::json!({"id": 125, "baseUrl": "https://example.invalid/clip", "backupUrl": [], "bandwidth": 2000, "mimeType": "video/mp4", "codecs": "hev1", "width": 1920, "height": 1080, "frameRate": "60000/1001", "size": 123456});
         let payload = bpi_rs::ApiEnvelope::<super::VideoDownloadResponse>::from_slice(
             serde_json::json!({"code": 0, "data": {"dash": {
-                "video": [], "audio": [track(30280)], "duration": 1,
+                "video": [video], "audio": [track(30280)], "duration": 1,
                 "dolby": {"type": 1, "audio": [track(30250)]},
                 "flac": {"audio": track(30251)}
             }}})
@@ -881,6 +916,10 @@ mod tests {
         .into_payload()
         .unwrap();
         let resolved = payload.into_play_url().unwrap();
+        let details = &resolved.video[0].details;
+        assert_eq!((details.width, details.height), (Some(1920), Some(1080)));
+        assert_eq!(details.frame_rate.as_deref(), Some("60000/1001"));
+        assert_eq!(details.size, Some(123456));
         assert_eq!(
             resolved
                 .audio
@@ -913,6 +952,7 @@ mod tests {
                     "cid": 2,
                     "title": "云端镜像 01",
                     "desc": "视频简介",
+                    "stat": {"view": 12345, "danmaku": 0},
                     "tname": "知识",
                     "pic": "https://example.invalid/cover.jpg",
                     "pubdate": 1767196800,
@@ -922,7 +962,8 @@ mod tests {
                         "id": 8122710,
                         "mid": 592988861,
                         "title": "云端镜像",
-                        "sections": [{"id": 21, "title": "前言", "episodes": [{"aid": 8}]}, {"id": 22, "title": "正篇", "episodes": [{"aid": 1}]}]
+                        "cover": "https://example.test/season.jpg",
+                        "sections": [{"id": 21, "title": "前言", "episodes": [{"aid": 8}]}, {"id": 22, "title": "正篇", "episodes": [{"aid": 1,"arc":{"pic":"https://example.test/cover.jpg"}}]}]
                     }
                 }
             }"#,
@@ -930,20 +971,40 @@ mod tests {
         .expect("fixture should deserialize");
         let snapshot = payload.into_snapshot().expect("payload should succeed");
 
+        let hint = snapshot.collection_hint.unwrap();
+        assert_eq!((hint.mid, hint.season_id), (592988861, 8122710));
+        assert_eq!(hint.sections[1].title, "正篇");
+        assert_eq!(hint.sections[1].episodes[0].aid, 1);
         assert_eq!(
-            snapshot.collection_hint,
-            Some(VideoCollectionRef {
-                mid: 592988861,
-                season_id: 8122710,
-            })
+            hint.sections[1].episodes[0]
+                .arc
+                .as_ref()
+                .unwrap()
+                .pic
+                .as_deref(),
+            Some("https://example.test/cover.jpg")
         );
         assert_eq!(snapshot.video.publish_date.as_deref(), Some("2026-01-01"));
         assert_eq!(snapshot.video.owner_name.as_deref(), Some("测试UP"));
         assert_eq!(snapshot.video.pages[0].duration_seconds, Some(120));
+        let statistics = snapshot.video.statistics.unwrap();
+        assert_eq!(
+            (statistics.view, statistics.danmaku, statistics.favorite),
+            (Some(12345), Some(0), None)
+        );
         assert_eq!(snapshot.video.nfo_metadata.description, "视频简介");
         assert_eq!(snapshot.video.nfo_metadata.genre, "知识");
         let collection = snapshot.video.collection.unwrap();
         assert_eq!(collection.title, "云端镜像");
+        assert_eq!(
+            collection.cover_url.as_deref(),
+            Some("https://example.test/season.jpg")
+        );
+        assert_eq!(
+            collection.section_cover_url.as_deref(),
+            Some("https://example.test/cover.jpg")
+        );
+        assert_eq!(collection.section_episode_count, Some(1));
         assert_eq!(collection.section.as_deref(), Some("正篇"));
         assert_eq!(collection.index, Some(2));
     }

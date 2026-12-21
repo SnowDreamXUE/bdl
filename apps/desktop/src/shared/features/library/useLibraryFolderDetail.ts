@@ -1,129 +1,27 @@
-import { computed, ref, watch } from 'vue';
-import type { LibraryContentSource, NormalizedItem } from '../../api/dto';
+import { useResultPages } from '../parse/useResultPages';
+import { useLibraryFolderSource } from './useLibraryFolderSource';
+import { computed } from 'vue';
+import type { LibraryContentSource } from '../../api/dto';
 import { useParseStore } from '../../stores/parse';
-import { bilibiliVideoUrl } from '../../utils/bilibiliLinks';
 import { useSourceParsing } from '../parse/useSourceParsing';
-import { selectableParts, selectsWholePosts } from '../parse/parseResultTree';
+import { selectsWholePosts } from '../parse/parseResultTree';
 
 export function useLibraryFolderDetail(
   props: { folder: LibraryContentSource; loadingInitial?: boolean },
 ) {
   const parse = useParseStore();
-  const subscribedCollection = computed(() => props.folder.kind === 'collected_favorite');
-  const pageSize = 20;
-  const currentPage = ref(1);
-  const pageItemIds = ref<Record<number, string[]>>({});
-  const failedCoverIds = ref<string[]>([]);
-  const source = computed(() => parse.sources[props.folder.parsed_source_id ?? ''] ?? null);
+  const source = useLibraryFolderSource(() => props.folder);
   const parsing = useSourceParsing(source);
   const canOpenVideo = computed(() => !!source.value && selectsWholePosts(source.value.source.kind));
   const { sourceId, activeLoading } = parsing;
-  const items = computed(() => {
-    const entries = source.value?.groups.flatMap((group) => group.items) ?? [];
-    return source.value?.source.kind === 'video'
-      ? entries.flatMap(item => item.parts.map(part => ({ ...item, id: part.id, title: part.title || item.title, parts: [part] })))
-      : entries;
-  });
-  const totalCount = computed(() => source.value?.source.kind === 'video' ? items.value.length : source.value?.source.total_count ?? props.folder.media_count);
-  const totalPages = computed(() => Math.max(1, Math.ceil(totalCount.value / pageSize)));
-  const pageItems = computed(() => {
-    if (totalPages.value === 1) return items.value;
-    const byId = new Map(items.value.map((item) => [item.id, item]));
-    return (pageItemIds.value[currentPage.value] ?? []).flatMap((id) => {
-      const item = byId.get(id);
-      return item ? [item] : [];
-    });
-  });
-  const selectedSet = computed(() => new Set(parse.activeSelection));
   const selectedCount = computed(() => parse.activeSelection.length);
   const loading = computed(() => props.loadingInitial || activeLoading.value);
-  watch(
-    sourceId,
-    () => {
-      currentPage.value = 1;
-      pageItemIds.value = sourceId.value ? { 1: items.value.slice(0, pageSize).map((item) => item.id) } : {};
-      failedCoverIds.value = [];
-    },
-    { immediate: true },
-  );
-  const itemPartIds = (item: NormalizedItem): string[] =>
-    selectableParts(item, source.value?.source.kind ?? 'unknown').map((part) => part.id);
-  const itemOwnerName = (item: NormalizedItem): string =>
-    item.owner_name?.trim() || props.folder.owner_name?.trim() || '未知 UP 主';
-  const rows = computed(() => pageItems.value.map(item => ({
-    id: item.id,
-    title: item.title,
-    meta: itemOwnerName(item),
-    partIds: itemPartIds(item),
-  })));
-  const itemSelected = (item: NormalizedItem): boolean => {
-    const partIds = itemPartIds(item);
-    return partIds.length > 0 && partIds.every((partId) => selectedSet.value.has(partId));
-  };
-  const currentPageSelected = computed(
-    () => pageItems.value.length > 0 && pageItems.value.every((item) => itemSelected(item)),
-  );
-  const toggleItem = (item: NormalizedItem) => {
-    if (loading.value) return;
-    if (sourceId.value) parse.togglePartIds(sourceId.value, itemPartIds(item));
-  };
-  const toggleCurrentPageSelection = () => {
-    if (!sourceId.value) return;
-    if (currentPageSelected.value) {
-      pageItems.value.forEach((item) => parse.togglePartIds(sourceId.value!, itemPartIds(item)));
-      return;
-    }
-    parse.selectPartIds(sourceId.value, pageItems.value.flatMap(itemPartIds));
-  };
   const clearSelection = () => {
     if (sourceId.value) parse.clearSelection(sourceId.value);
   };
-  const goToPage = async (targetPage: number) => {
-    if (!sourceId.value || loading.value) return;
-    const requestedSource = sourceId.value;
-    const nextPage = Math.min(Math.max(1, targetPage), totalPages.value);
-    if (source.value?.source.kind === 'watch_later' || source.value?.source.kind === 'video') {
-      pageItemIds.value[nextPage] = items.value.slice((nextPage - 1) * pageSize, nextPage * pageSize).map((item) => item.id);
-    }
-    if (!pageItemIds.value[nextPage]) {
-      const ids = await parse.loadPage(requestedSource, nextPage);
-      if (ids === null || sourceId.value !== requestedSource) return;
-      pageItemIds.value[nextPage] = ids;
-    }
-    currentPage.value = nextPage;
-  };
-  const formatDuration = (seconds: number | null): string => {
-    if (!seconds || seconds <= 0) return '--:--';
-    const hours = Math.floor(seconds / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
-    const remaining = Math.floor(seconds % 60);
-    return hours > 0
-      ? `${hours}:${String(minutes).padStart(2, '0')}:${String(remaining).padStart(2, '0')}`
-      : `${minutes}:${String(remaining).padStart(2, '0')}`;
-  };
   return {
     ...parsing,
-    parse,
-    subscribedCollection,
-    pageSize,
-    currentPage,
-    failedCoverIds,
-    source,
-    canOpenVideo,
-    items,
-    totalCount,
-    totalPages,
-    pageItems,
-    selectedCount,
-    loading,
-    rows,
-    itemSelected,
-    currentPageSelected,
-    toggleItem,
-    toggleCurrentPageSelection,
-    clearSelection,
-    goToPage,
-    formatDuration,
-    bilibiliVideoUrl,
+    ...useResultPages(source, () => props.folder.media_count),
+    parse, source, canOpenVideo, selectedCount, loading, clearSelection,
   };
 }

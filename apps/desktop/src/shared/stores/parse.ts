@@ -1,6 +1,9 @@
+import type { VideoSort } from '../features/parse/videoList'
 import preparationBlockingCodes from '../../../../../crates/bdl-tauri/src/preparation-blocking-codes.json'
 import { problemMessage } from '../utils/publicError'
 import { defineStore } from 'pinia'
+import { markRaw, watch } from 'vue'
+import { SourceCache, type SourceSnapshot } from './sourceCache'
 
 import { commandDiagnostic } from '../utils/commandDiagnostic'
 import { classifyFailure } from '../utils/failureDiagnostic'
@@ -8,6 +11,7 @@ import { classifyFailure } from '../utils/failureDiagnostic'
 import type {
   DocumentTreeDirectory,
   DownloadMediaMode,
+  DownloadWorkflow,
   DuplicateTaskPolicy,
   NormalizedItem,
   NormalizedPart,
@@ -20,6 +24,7 @@ import {
   parseCreateSource,
   parseLoadMore,
   parseLoadPage,
+  parseLoadSection,
   parseCancel,
   type ParseCancelReason,
   type SelectionCreateTasksRequest,
@@ -32,12 +37,15 @@ import { useQueueStore } from './queue'
 import { useSettingsStore } from './settings'
 import { useUiStore } from './ui'
 import { usePreparationsStore } from './preparations'
-import { isSingleVideoInput } from '../utils/bilibiliLinks'
 import type { InlineNotice, NoticeTone } from './feedback'
 import { NOTICE_CLEAR_DELAY } from './feedback'
 import { buildBatchSelectionBySource, selectedBatchSourceIds, toggleBatchEntrySelection } from './parseBatch'
+import { hasMultipleCollectionSections } from '../features/parse/collectionSections'
 import { selectsWholePosts, selectableParts } from '../features/parse/parseResultTree'
+import { defaultDownloadDraft, downloadDraft } from '../utils/downloadWorkflow'
+import { isSingleVideo } from '../utils/sourceMedia'
 
+const pendingEstimateTracks = new WeakMap<NormalizedSourceTree, Promise<NormalizedSourceTree>>()
 
 interface BackgroundParseJob {
   sourceId: string
@@ -50,7 +58,7 @@ interface BackgroundParseJob {
   detail?: string
   failures: Array<{ partId: string; title: string; message: string; detail?: string }>
   donePartIds: string[]
-  options: CreateTaskOptions
+  request?: SelectionCreateTasksRequest
 }
 
 interface SourceOutcome {
@@ -60,8 +68,21 @@ interface SourceOutcome {
   detail: string
 }
 
+type SectionView = { id: string; page: number; fromVideo?: boolean }
+
+export interface DetailLocation {
+  sourceId: string
+  page: number
+  section?: SectionView
+  selected: string[]
+}
+
 interface ParseState {
+  sourceCache: SourceCache
+  rootInput: string
   operationsBySource: Record<string, string[]>
+  browsingPageBySource: Record<string, number>
+  pageItemsBySource: Record<string, Record<number, string[]>>
   sourceEpochById: Record<string, string>
   preparationBySource: Record<string, { total: number; processed: number; failures: Array<{ itemId: string; title: string; message: string; detail?: string; partIds: string[] }> }>
   createGeneration: number
@@ -70,6 +91,9 @@ interface ParseState {
   input: string
   sources: Record<string, NormalizedSourceTree>
   sourceOrder: string[]
+  sectionViews: Record<string, SectionView>
+  videoSorts: Record<string, Record<string, VideoSort>>
+  resultPageBySource: Record<string, number>
   activeSourceId: string | null
   batchMode: boolean
   batchEntries: ParseBatchEntry[]
@@ -93,6 +117,7 @@ export interface ParseBatchEntry {
 }
 
 export interface CreateTaskOptions {
+  downloadWorkflow?: DownloadWorkflow
   downloadPresetId?: string
   partIdsBySource?: Record<string, string[]>
   silent?: boolean
@@ -149,9 +174,22 @@ const mediaPreferencesForTaskRequest = (
 
 export type PacedParsingResult = 'completed' | 'stopped' | 'failed'
 
+function waitUntil(ready: () => boolean) {
+  if (ready()) return Promise.resolve()
+  return new Promise<void>(resolve => {
+    const stop = watch(ready, value => {
+      if (value) { stop(); resolve() }
+    })
+  })
+}
+
 export const useParseStore = defineStore('parse', {
   state: (): ParseState => ({
+    sourceCache: markRaw(new SourceCache()),
+    rootInput: '',
     operationsBySource: {},
+    browsingPageBySource: {},
+    pageItemsBySource: {},
     sourceEpochById: {},
     createGeneration: 0,
     stoppedBatchInput: null,
@@ -160,6 +198,9 @@ export const useParseStore = defineStore('parse', {
     input: '',
     sources: {},
     sourceOrder: [],
+    sectionViews: {},
+    videoSorts: {},
+    resultPageBySource: {},
     activeSourceId: null,
     batchMode: false,
     batchEntries: [],
@@ -174,6 +215,11 @@ export const useParseStore = defineStore('parse', {
     noticeTimer: null,
   }),
   getters: {
+    activeCollectionSection(state) {
+      const id = state.activeSourceId
+      if (!id) return null
+      return state.sources[id]?.groups.find(group => group.id === state.sectionViews[id]?.id) ?? null
+    },
     orderedSources(state): NormalizedSourceTree[] {
       return state.sourceOrder.map((id) => state.sources[id]).filter(Boolean)
     },
@@ -194,6 +240,32 @@ export const useParseStore = defineStore('parse', {
     },
   },
   actions: {
+    rememberDetail(sourceId: string): DetailLocation {
+      const section = this.sectionViews[sourceId]
+      return {
+        sourceId,
+        page: this.resultPageBySource[sourceId] ?? 1,
+        section: section && { ...section },
+        selected: [...(this.selectionBySource[sourceId] ?? [])],
+      }
+    },
+    openDetail(tree: NormalizedSourceTree, sectionId?: string) {
+      const id = tree.source.id
+      if (!this.sources[id] || tree.source.kind === 'video' || sectionId) this.upsertSource(tree)
+      this.activeSourceId = id
+      if (sectionId) this.sectionViews[id] = { id: sectionId, page: 1, fromVideo: true }
+      else delete this.sectionViews[id]
+      this.resultPageBySource[id] = 1
+      this.clearSelection(id)
+    },
+    restoreDetail(location: DetailLocation) {
+      const id = location.sourceId
+      this.activeSourceId = id
+      this.resultPageBySource[id] = location.page
+      if (location.section) this.sectionViews[id] = location.section
+      else delete this.sectionViews[id]
+      this.selectPartIds(id, location.selected, 'replace')
+    },
     beginOperation(sourceId: string) {
       const id = crypto.randomUUID()
       this.operationsBySource[sourceId] = [...(this.operationsBySource[sourceId] ?? []), id]
@@ -214,6 +286,11 @@ export const useParseStore = defineStore('parse', {
       this.errorDetailsBySource[sourceId] = commandDiagnostic(error, `操作: ${operation}\n来源: ${this.sources[sourceId].source.title}\n链接: ${this.sources[sourceId].source.input}`)
     },
     setNotice(message: string, tone: NoticeTone = 'info', actionLabel?: string, detail?: string) {
+      if (!actionLabel && !detail && (tone === 'success' || tone === 'info')) {
+        this.clearNotice()
+        useUiStore().pushToast(message, tone)
+        return
+      }
       this.notice = { message, tone, actionLabel, detail }
       if (this.noticeTimer !== null && typeof window !== 'undefined') {
         window.clearTimeout(this.noticeTimer)
@@ -234,36 +311,28 @@ export const useParseStore = defineStore('parse', {
         this.noticeTimer = null
       }
     },
-    async openLibraryVideo(input: string, isCurrent: () => boolean) {
-      const parent = this.activeSource?.source
-      if (!parent || !selectsWholePosts(parent.kind) || this.loadingBySource[parent.id] || this.pacedParsingBySource[parent.id]) return
-      const expandCollection = parent.kind !== 'collection' && parent.kind !== 'series'
-      const generation = this.createGeneration
-      const epoch = this.sourceEpochById[parent.id]
-      const operation = this.beginOperation(parent.id)
-      this.loadingBySource[parent.id] = true
-      this.clearNotice()
-      try {
-        const tree = await parseCreateSource({ input, fetch_streams: false, expand_video_collection: expandCollection }, operation)
-        if (!isCurrent() || !this.ownsSource(parent.id, generation, epoch) || this.activeSourceId !== parent.id) return
-        this.upsertSource(tree)
-        this.activeSourceId = tree.source.id
-        if (expandCollection && tree.source.kind === 'video') this.setNotice('该视频没有所属合集。', 'info')
-        else this.clearNotice()
-        return tree
-      } catch (error) {
-        if (isCurrent() && this.activeSourceId === parent.id && this.ownsSource(parent.id, generation, epoch) && !this.pacedParsingStopRequestedBySource[parent.id]) {
-          this.setNotice(errorMessage(error), 'danger', undefined, commandDiagnostic(error, `操作: 解析内容库视频\n来源: ${input}`))
-        }
-      } finally {
-        this.endOperation(parent.id, operation)
-        if (this.ownsSource(parent.id, generation, epoch)) {
-          this.loadingBySource[parent.id] = false
-          this.pacedParsingStopRequestedBySource[parent.id] = false
-        }
+    // Capture only completed browsing data before clearing the workspace.
+    // Selections, pending requests and errors belong to the current visit.
+    snapshotSource(sourceId: string): SourceSnapshot | undefined {
+      const tree = this.sources[sourceId]
+      if (!tree) return
+      return {
+        tree,
+        pages: this.pageItemsBySource[sourceId] ?? {},
+        page: this.resultPageBySource[sourceId] ?? 1,
+        sorts: this.videoSorts[sourceId] ?? {},
       }
     },
-    async createSource(input?: string, options: { singleVideo?: boolean; expandVideoCollection?: boolean } = {}): Promise<boolean> {
+    resetSourceCache() {
+      this.sourceCache = markRaw(new SourceCache())
+    },
+    async toggleRefresh() {
+      if (this.loadingBySource.__create__) return this.stopPacedParsing('__create__')
+      if (this.backgroundJob?.status === 'running') return false
+      const input = this.isBatch ? this.batchEntries.map(entry => entry.input).join('\n') : this.rootInput
+      return this.createSource(input, { refresh: true })
+    },
+    async createSource(input?: string, { refresh = false } = {}): Promise<boolean> {
       const inputs = splitParseInputs(input ?? this.input)
 
       if (inputs.length === 0) {
@@ -271,30 +340,28 @@ export const useParseStore = defineStore('parse', {
         return false
       }
 
-      if (options.singleVideo && (inputs.length !== 1 || !isSingleVideoInput(inputs[0]))) {
-        this.setNotice('请输入一个视频链接或 BV / AV；合集、收藏夹等来源请切换到批量解析。', 'warning')
-        return false
-      }
-
-      const resuming = !options.singleVideo && this.stoppedBatchInput === inputs.join('\n')
+      const cache = this.sourceCache
+      cache.save(id => this.snapshotSource(id))
+      const resuming = !refresh && this.stoppedBatchInput === inputs.join('\n')
       const previousEntries = resuming ? this.batchEntries : []
       const previousSelection = new Set(this.selectedBatchEntryIds)
-      this.stoppedBatchInput = null
+      if (!refresh) this.stoppedBatchInput = null
       this.pacedParsingStopRequestedBySource.__create__ = false
       const generation = ++this.createGeneration
-      const batch = resuming || inputs.length > 1
+      const batch = resuming || inputs.length > 1 || (refresh && this.isBatch)
       this.loadingBySource.__create__ = true
       try {
         const outcomes: SourceOutcome[] = []
         while (outcomes.length < inputs.length && !this.pacedParsingStopRequestedBySource.__create__) {
-          if (generation !== this.createGeneration) return false
+          if (generation !== this.createGeneration || cache !== this.sourceCache) return false
           const sourceInput = inputs[outcomes.length]
           const operationId = this.beginOperation('__create__')
           try {
-            const tree = await parseCreateSource({
+            const cached = refresh ? undefined : cache.get(sourceInput)
+            const tree = cached ? cloneTree(cached.tree) : await parseCreateSource({
               input: sourceInput,
               fetch_streams: false,
-              expand_video_collection: !batch && !options.singleVideo && options.expandVideoCollection !== false,
+              expand_video_collection: false,
             }, operationId)
             outcomes.push({ input: sourceInput, tree, error: null, detail: '' })
           } catch (error) {
@@ -320,14 +387,20 @@ export const useParseStore = defineStore('parse', {
         }
         for (const outcome of outcomes) {
           if (!outcome.tree) continue
-          if ((batch || options.singleVideo) && outcome.tree.source.kind !== 'video') {
-            failures.push({ ...outcome, tree: null, error: options.singleVideo ? '该链接不是单个视频，请切换到批量解析。' : '批量模式只支持视频链接' })
+          if (batch && outcome.tree.source.kind !== 'video') {
+            failures.push({ ...outcome, tree: null, error: '批量模式只支持视频链接' })
+            continue
+          }
+          if (batch && !batchPart(outcome.tree, outcome.input)) {
+            failures.push({ ...outcome, tree: null, error: '指定的分 P 不存在' })
             continue
           }
           validOutcomes.push({ ...outcome, tree: outcome.tree })
         }
         const trees = uniqueSourceTrees(validOutcomes.map((outcome) => outcome.tree))
-        if (trees.length === 0) {
+        if (cache !== this.sourceCache) return false
+        if (refresh && this.pacedParsingStopRequestedBySource.__create__) return false
+        if (trees.length === 0 || (refresh && failures.length)) {
           if (this.pacedParsingStopRequestedBySource.__create__ && failures.length === 0) return false
           this.setNotice(failures[0]?.error ?? '解析失败', 'danger', undefined, failures.map((failure) => failure.detail).filter(Boolean).join('\n\n'))
           return false
@@ -340,16 +413,37 @@ export const useParseStore = defineStore('parse', {
           if (generation !== this.createGeneration) return false
         }
 
-        if (generation !== this.createGeneration) return false
+        if (generation !== this.createGeneration || cache !== this.sourceCache) return false
+        const saved = refresh || batch ? undefined : cache.get(inputs[0])
+        const selectedBefore = this.activeSelection.length
+        const previousSorts = this.videoSorts
+        const unselectedInputs = new Set((refresh ? this.batchEntries : previousEntries)
+          .filter(entry => !previousSelection.has(entry.id)).map(entry => entry.input))
+        if (this.backgroundJob && this.backgroundJob.status !== 'running') this.backgroundJob = null
+        this.rootInput = batch ? '' : inputs[0]
+        this.sectionViews = {}
+        this.videoSorts = {}
+        this.resultPageBySource = {}
         for (const tree of trees) {
           const sourceId = tree.source.id
           this.loadingBySource[sourceId] = false
           this.pacedParsingBySource[sourceId] = false
-          this.sources[sourceId] = tree
+          if (refresh && !batch && this.sources[sourceId]) {
+            this.upsertSource(tree, { refresh: true })
+            // A non-default sort requires the complete list. Refresh starts on page one.
+            if (!tree.source.has_more) this.videoSorts[sourceId] = previousSorts[sourceId] ?? {}
+          } else {
+            this.sources[sourceId] = tree
+            this.selectionBySource[sourceId] = []
+          }
+          this.pageItemsBySource[sourceId] = { ...saved?.pages }
+          if (saved) {
+            this.resultPageBySource[sourceId] = saved.page
+            this.videoSorts[sourceId] = { ...saved.sorts }
+          }
           this.sourceEpochById[sourceId] = crypto.randomUUID()
           this.errorsBySource[sourceId] = null
           this.errorDetailsBySource[sourceId] = null
-          this.selectionBySource[sourceId] = batch ? [] : defaultSelection(tree)
         }
         this.sourceOrder = trees.map((tree) => tree.source.id)
         this.activeSourceId = this.sourceOrder[0] ?? null
@@ -373,40 +467,86 @@ export const useParseStore = defineStore('parse', {
                 : []
             })
           : []
-        const unselectedInputs = new Set(previousEntries.filter(entry => !previousSelection.has(entry.id)).map(entry => entry.input))
+        cache.bind(validOutcomes)
+        cache.save(id => this.snapshotSource(id))
         this.selectedBatchEntryIds = this.batchEntries.filter(entry => !unselectedInputs.has(entry.input)).map(entry => entry.id)
-        this.syncBatchSelection()
-        if (!options.singleVideo) this.input = [...failures.map((failure) => failure.input), ...inputs.slice(outcomes.length)].join('\n')
+        if (batch) this.syncBatchSelection()
+        if (!refresh) this.input = [...failures.map((failure) => failure.input), ...inputs.slice(outcomes.length)].join('\n')
         if (batch && this.pacedParsingStopRequestedBySource.__create__ && this.input) this.stoppedBatchInput = this.input
-        if (failures.length > 0) {
+        if (refresh) {
+          const removed = selectedBefore - this.activeSelection.length
+          this.setNotice(!batch && removed > 0 ? `已刷新，当前列表外的 ${removed} 项已取消勾选` : '已刷新', 'info')
+        } else if (failures.length > 0) {
           this.setNotice(`已解析 ${validOutcomes.length} 个链接，${failures.length} 个失败已保留`, 'warning', undefined, failures.map((failure) => failure.detail).filter(Boolean).join('\n\n'))
         } else {
           this.clearNotice()
         }
+        if (!batch && !this.pacedParsingStopRequestedBySource.__create__ && this.activeSourceId) this.autoParsePages(this.activeSourceId)
         return true
       } finally {
         if (generation === this.createGeneration) this.loadingBySource.__create__ = false
       }
     },
-    async loadPage(sourceId: string, pageNumber: number): Promise<string[] | null> {
-      if (!this.sources[sourceId] || this.loadingBySource[sourceId] || this.pacedParsingBySource[sourceId]) return null
+    async loadSection(sourceId: string, groupId: string): Promise<boolean> {
+      const tree = this.sources[sourceId]
+      if (!tree || this.loadingBySource[sourceId] || this.browsingPageBySource[sourceId] || this.pacedParsingBySource[sourceId]) return false
       const generation = this.createGeneration
       const epoch = this.sourceEpochById[sourceId]
+      const owns = () => this.ownsSource(sourceId, generation, epoch)
       const operationId = this.beginOperation(sourceId)
       this.loadingBySource[sourceId] = true
-      this.errorsBySource[sourceId] = null
-      this.errorDetailsBySource[sourceId] = null
       try {
-        const result = await parseLoadPage({ source_id: sourceId, snapshot: cloneTree(this.sources[sourceId]), operation_id: operationId, page_number: pageNumber })
-        if (!this.ownsSource(sourceId, generation, epoch)) return null
-        this.upsertSource(result.tree)
-        return result.item_ids
+        const updated = await parseLoadSection({ source_id: sourceId, snapshot: cloneTree(tree), operation_id: operationId }, groupId)
+        if (!owns()) return false
+        this.upsertSource(updated)
+        return true
       } catch (error) {
-        if (this.ownsSource(sourceId, generation, epoch)) this.recordSourceFailure(sourceId, error, `加载第 ${pageNumber} 页`)
-        return null
+        if (owns()) this.recordSourceFailure(sourceId, error, '解析分组')
+        return false
       } finally {
         this.endOperation(sourceId, operationId)
-        if (this.ownsSource(sourceId, generation, epoch)) this.loadingBySource[sourceId] = false
+        if (this.sourceEpochById[sourceId] === epoch) this.loadingBySource[sourceId] = false
+      }
+    },
+    async loadPage(sourceId: string, pageNumber: number): Promise<string[] | null> {
+      if (!this.sources[sourceId] || this.browsingPageBySource[sourceId]) return null
+      const cached = this.pageItemsBySource[sourceId]?.[pageNumber]
+      if (cached) return cached
+      const generation = this.createGeneration
+      const epoch = this.sourceEpochById[sourceId]
+      const ownsSource = () => this.ownsSource(sourceId, generation, epoch)
+      if (this.loadingBySource[sourceId] && !this.pacedParsingBySource[sourceId]) return null
+      this.browsingPageBySource[sourceId] = pageNumber
+      let operationId: string | undefined
+      try {
+        // Use the same snapshot in sequence. An explicit jump gets the next request slot.
+        if (this.loadingBySource[sourceId]) {
+          await waitUntil(() => !this.loadingBySource[sourceId] || !ownsSource() || !!this.pacedParsingStopRequestedBySource[sourceId])
+        }
+        if (!ownsSource() || (this.pacedParsingBySource[sourceId] && this.pacedParsingStopRequestedBySource[sourceId])) return null
+        operationId = this.beginOperation(sourceId)
+        this.loadingBySource[sourceId] = true
+        this.errorsBySource[sourceId] = null
+        this.errorDetailsBySource[sourceId] = null
+        const result = await parseLoadPage({ source_id: sourceId, snapshot: cloneTree(this.sources[sourceId]), operation_id: operationId, page_number: pageNumber })
+        if (!ownsSource()) return null
+        this.upsertSource(result.tree)
+        const pages = this.pageItemsBySource[sourceId] ??= {}
+        pages[pageNumber] = result.item_ids
+        advancePageCursor(this.sources[sourceId], pages)
+        return result.item_ids
+      } catch (error) {
+        if (ownsSource() && !this.pacedParsingStopRequestedBySource[sourceId]) this.recordSourceFailure(sourceId, error, `加载第 ${pageNumber} 页`)
+        return null
+      } finally {
+        if (operationId) this.endOperation(sourceId, operationId)
+        if (this.sourceEpochById[sourceId] === epoch) {
+          if (operationId) {
+            this.loadingBySource[sourceId] = false
+            if (!this.pacedParsingBySource[sourceId]) this.pacedParsingStopRequestedBySource[sourceId] = false
+          }
+          delete this.browsingPageBySource[sourceId]
+        }
       }
     },
     async loadNextPage(sourceId: string): Promise<boolean> {
@@ -424,6 +564,13 @@ export const useParseStore = defineStore('parse', {
         if (tree.source.has_more && tree.source.loaded_count <= current.source.loaded_count && pageNumber(tree) === pageNumber(current)) {
           throw new Error('来源未返回下一页，已保留当前解析结果。')
         }
+        const page = pageNumber(tree)
+        const pages = this.pageItemsBySource[sourceId]
+        if (page && pages && !pages[page]) {
+          const previous = new Set(current.groups.flatMap(group => group.items.map(item => item.id)))
+          pages[page] = tree.groups.flatMap(group => group.items.map(item => item.id)).filter(id => !previous.has(id))
+        }
+        if (pages) advancePageCursor(tree, pages)
         this.upsertSource(tree)
         return true
       } catch (error) {
@@ -486,16 +633,18 @@ export const useParseStore = defineStore('parse', {
           progress.processed++
         }
       } finally {
-        if (owns()) this.pacedParsingBySource[sourceId] = false
+        if (this.sourceEpochById[sourceId] === epoch) this.pacedParsingBySource[sourceId] = false
       }
     },
     async startBackgroundDownload(sourceId: string, retryFailed = false, confirmedOptions?: CreateTaskOptions): Promise<void> {
       if (this.backgroundJob?.status === 'running' || this.pacedParsingBySource[sourceId] || this.loadingBySource[sourceId]) return
       const source = this.sources[sourceId]
       if (!source) return
-      const previous = this.backgroundJob?.sourceId === sourceId ? this.backgroundJob : null
+      // Only continuation and explicit failure retries can reuse a checkpoint.
+      const previous = !confirmedOptions && this.backgroundJob?.sourceId === sourceId &&
+        (retryFailed || this.backgroundJob.status !== 'completed') ? this.backgroundJob : null
       if (retryFailed && !previous?.failures.length) return
-      let job: BackgroundParseJob = previous ?? { sourceId, title: source.source.title, status: 'running', processed: 0, created: 0, skipped: 0, error: null, failures: [], donePartIds: [], options: {} }
+      let job: BackgroundParseJob = previous ?? { sourceId, title: source.source.title, status: 'running', processed: 0, created: 0, skipped: 0, error: null, failures: [], donePartIds: [] }
       job.status = 'running'
       job.error = null
       job.detail = undefined
@@ -508,26 +657,18 @@ export const useParseStore = defineStore('parse', {
       const done = new Set(job.donePartIds)
       const retryIds = retryFailed ? job.failures.map((failure) => failure.partId) : null
       retryIds?.forEach((id) => done.delete(id))
-      const stopped = () => Boolean(this.pacedParsingStopRequestedBySource[sourceId]) || !this.sources[sourceId]
+      const epoch = this.sourceEpochById[sourceId]
+      const owns = () => this.backgroundJob === job && this.sourceEpochById[sourceId] === epoch
+      const stopped = () => !owns() || Boolean(this.pacedParsingStopRequestedBySource[sourceId])
       try {
         const settings = useSettingsStore()
         await settings.ensureLoaded()
-        const defaults: SettingsSnapshot = JSON.parse(JSON.stringify(settings.saved))
-        const options: CreateTaskOptions = confirmedOptions ?? (previous && Object.keys(job.options).length ? job.options : {
-          downloadDir: defaults.download_dir ?? 'downloads', archiveMode: defaults.archive_mode,
-          mediaMode: defaults.media_mode,
-          downloadPresetId: defaults.selected_download_preset,
-          outputExtension: defaults.media_mode === 'audio_only' ? defaults.audio_output_format : defaults.output_extension, namingTemplate: defaults.naming_template, namingVersion: defaults.naming_template_version,
-          subtitleFormat: defaults.subtitle_format, danmakuFormat: defaults.danmaku_format,
-          duplicateNamingStrategy: defaults.duplicate_naming_strategy, archiveAssets: defaults.archive_assets,
-          retainRawStreams: defaults.retain_raw_streams, embedCover: defaults.embed_cover,
-          embedSubtitles: defaults.embed_subtitles, missingQualityPolicy: defaults.missing_quality_policy,
-          quality: defaults.media_preferences.video.length ? 'best' : defaults.quality,
-          codec: defaults.media_preferences.video.length ? 'auto' : defaults.codec,
-          audioQuality: defaults.media_preferences.audio.length ? 'best' : defaults.audio_quality,
-          mediaPreferences: defaults.media_preferences, duplicatePolicy: 'skip', silent: true,
-        })
-        job.options = options
+        if (!job.request) {
+          const saved = settings.saved
+          const options = confirmedOptions ?? { downloadWorkflow: defaultDownloadDraft(saved).workflow, duplicatePolicy: 'skip' }
+          job.request = markRaw(backgroundRequest(sourceId, options, saved))
+        }
+        const request = job.request
         while (!stopped()) {
           const tree = this.sources[sourceId]
           const parts = indexSourceParts(tree)
@@ -543,7 +684,9 @@ export const useParseStore = defineStore('parse', {
           for (let start = 0; start < pending.length && !stopped();) {
             const first = parts.get(pending[start])
             let end = start + 1
-            if (byPost || first?.part.cid != null) {
+            // Keep page boundaries for loading, but publish each resolved collection video immediately.
+            const resolvePerVideo = tree.source.kind === 'collection' || tree.source.kind === 'series'
+            if (!resolvePerVideo && (byPost || first?.part.cid != null)) {
               const firstPosition = first?.item.nfo_metadata?.index
               const endOfPage = byPost && firstPosition ? Math.ceil(firstPosition / batchSize) * batchSize : Infinity
               while (end < pending.length && end - start < batchSize) {
@@ -571,11 +714,12 @@ export const useParseStore = defineStore('parse', {
             const operationId = this.beginOperation(sourceId)
             let result: Awaited<ReturnType<typeof selectionEnqueueBatch>>
             try {
-              result = await selectionEnqueueBatch(taskRequest(sourceId, ids, options, defaults), cloneTree(snapshot), operationId, (byPost ? first : item)?.itemIndex ?? 0)
+              result = await selectionEnqueueBatch({ ...request, part_ids: ids }, cloneTree(snapshot), operationId, (byPost ? first : item)?.itemIndex ?? 0)
             } finally {
               this.endOperation(sourceId, operationId)
             }
             useQueueStore().applyCreatedTasks(result.created)
+            if (!owns()) return
             job.created += result.created.length
             job.skipped += result.skipped
             const processed = new Set(result.processed_part_ids)
@@ -603,20 +747,42 @@ export const useParseStore = defineStore('parse', {
           if (!progressed && !stopped()) throw Object.assign(new Error(this.errorsBySource[sourceId] ?? '没有加载到更多内容，已停止添加'), { detail: this.errorDetailsBySource[sourceId] })
         }
         const remaining = retryFailed && this.sources[sourceId] && (this.sources[sourceId].source.has_more || collectPartIds(this.sources[sourceId]).some((id) => !done.has(id)))
-        if (this.backgroundJob) this.backgroundJob.status = stopped() || remaining ? 'stopped' : 'completed'
+        if (owns()) {
+          job.status = stopped() || remaining ? 'stopped' : 'completed'
+          if (job.status === 'completed' && !job.failures.length) useUiStore().notifyQueued(job.created, job.skipped)
+        }
       } catch (error) {
-        if (this.backgroundJob) {
-          this.backgroundJob.status = stopped() ? 'stopped' : 'failed'
-          this.backgroundJob.error = stopped() ? null : errorMessage(error)
-          this.backgroundJob.detail = stopped() ? undefined : commandDiagnostic(error, `操作: 后台解析下载\n来源: ${source.source.title}`)
+        if (owns()) {
+          job.status = stopped() ? 'stopped' : 'failed'
+          job.error = stopped() ? null : errorMessage(error)
+          job.detail = stopped() ? undefined : commandDiagnostic(error, `操作: 后台解析下载\n来源: ${source.source.title}`)
         }
         if (!stopped()) this.recordSourceFailure(sourceId, error)
       } finally {
-        job.donePartIds = [...done]
-        this.pacedParsingBySource[sourceId] = false
-        this.pacedParsingStopRequestedBySource[sourceId] = false
-        this.loadingBySource[sourceId] = false
+        if (owns()) {
+          job.donePartIds = [...done]
+          this.pacedParsingBySource[sourceId] = false
+          this.pacedParsingStopRequestedBySource[sourceId] = false
+        } else if (this.backgroundJob === job) {
+          this.backgroundJob = null
+        }
       }
+    },
+    enterCollectionSection(sourceId: string, groupId: string) {
+      const tree = this.sources[sourceId]
+      if (this.activeSourceId !== sourceId || !tree?.groups.some(group => group.id === groupId)) return
+      this.sectionViews[sourceId] = { id: groupId, page: 1 }
+    },
+    leaveCollectionSection() {
+      const id = this.activeSourceId
+      if (!id || !this.activeCollectionSection) return false
+      const fromVideo = this.sectionViews[id]?.fromVideo
+      delete this.sectionViews[id]
+      return !fromVideo
+    },
+    autoParsePages(sourceId: string) {
+      if (hasMultipleCollectionSections(this.sources[sourceId])) return
+      if (useSettingsStore().saved.parse_rules.auto_parse) void this.parseAllPages(sourceId)
     },
     async parseAllPages(sourceId: string): Promise<PacedParsingResult> {
       if (!this.sources[sourceId]?.source.has_more) return 'completed'
@@ -626,6 +792,10 @@ export const useParseStore = defineStore('parse', {
       this.pacedParsingStopRequestedBySource[sourceId] = false
       try {
         while (this.sources[sourceId]?.source.has_more) {
+          if (this.browsingPageBySource[sourceId]) {
+            await waitUntil(() => !this.browsingPageBySource[sourceId] || this.sourceEpochById[sourceId] !== epoch || !!this.pacedParsingStopRequestedBySource[sourceId])
+            if (this.sourceEpochById[sourceId] !== epoch || this.pacedParsingStopRequestedBySource[sourceId]) return 'stopped'
+          }
           const loaded = await this.loadNextPage(sourceId)
           if (this.sourceEpochById[sourceId] !== epoch || this.pacedParsingStopRequestedBySource[sourceId]) return 'stopped'
           if (!loaded) return 'failed'
@@ -645,14 +815,22 @@ export const useParseStore = defineStore('parse', {
       })))
     },
     async clearWorkspace(reason: ParseCancelReason = 'workspace_cleared') {
-      if (this.backgroundJob?.status === 'running') { this.setNotice('还有内容正在添加，请先停止添加。', 'warning'); return }
+      if (reason !== 'account_changed' && this.backgroundJob?.status === 'running') { this.setNotice('还有内容正在添加，请先停止添加。', 'warning'); return }
+      if (reason !== 'account_changed') this.sourceCache.save(id => this.snapshotSource(id))
+      this.sourceCache.bind([])
+      this.rootInput = ''
       this.createGeneration++
       this.stoppedBatchInput = null
       const stopping = Object.keys(this.operationsBySource).map(id => this.stopPacedParsing(id, reason))
       this.input = ''
       this.clearNotice()
+      this.sectionViews = {}
+      this.videoSorts = {}
+      this.resultPageBySource = {}
       this.sources = {}
       this.sourceEpochById = {}
+      this.pageItemsBySource = {}
+      this.browsingPageBySource = {}
       this.operationsBySource = {}
       this.preparationBySource = {}
       this.backgroundJob = null
@@ -675,8 +853,13 @@ export const useParseStore = defineStore('parse', {
       await this.stopPacedParsing(sourceId, 'workspace_cleared')
       if (this.sourceEpochById[sourceId] !== epoch) return
       if (this.backgroundJob?.sourceId === sourceId) this.backgroundJob = null
+      delete this.sectionViews[sourceId]
+      delete this.videoSorts[sourceId]
+      delete this.resultPageBySource[sourceId]
       delete this.sources[sourceId]
       delete this.sourceEpochById[sourceId]
+      delete this.pageItemsBySource[sourceId]
+      delete this.browsingPageBySource[sourceId]
       delete this.preparationBySource[sourceId]
       delete this.selectionBySource[sourceId]
       delete this.errorsBySource[sourceId]
@@ -774,6 +957,22 @@ export const useParseStore = defineStore('parse', {
     ): Promise<CreateTasksForSourcesResult | null> {
       return this.createTasksForSources([sourceId], options)
     },
+    async singleVideoEstimateSnapshot(tree: NormalizedSourceTree, partIds: string[]) {
+      const sourceId = tree.source.id
+      const pending = pendingEstimateTracks.get(tree)
+      if (pending) return pending
+      const operationId = this.beginOperation(sourceId)
+      const request = selectionPrepare(sourceId, partIds, cloneTree(tree), operationId)
+      pendingEstimateTracks.set(tree, request)
+      try {
+        const prepared = await request
+        if (this.sources[sourceId] === tree) this.upsertSource(prepared)
+        return prepared
+      } finally {
+        pendingEstimateTracks.delete(tree)
+        this.endOperation(sourceId, operationId)
+      }
+    },
     async estimateDownloadSizeForSources(
       sourceIds: string[],
       options: CreateTaskOptions = {},
@@ -782,7 +981,11 @@ export const useParseStore = defineStore('parse', {
       const targets = uniquePartIds(sourceIds).filter(
         (sourceId) => ((options.partIdsBySource?.[sourceId] ?? this.selectionBySource[sourceId])?.length ?? 0) > 0,
       )
-      const snapshots = targets.map(sourceId => ({ sourceId, snapshot: cloneTree(this.sources[sourceId]), partIds: [...(options.partIdsBySource?.[sourceId] ?? this.selectionBySource[sourceId] ?? [])] }))
+      const snapshots = targets.map(sourceId => ({
+        sourceId,
+        tree: this.sources[sourceId],
+        partIds: [...(options.partIdsBySource?.[sourceId] ?? this.selectionBySource[sourceId] ?? [])],
+      }))
       await settings.ensureLoaded()
       const mediaPreferences = mediaPreferencesForTaskRequest(options, settings.saved)
       const aggregate: SelectionSizeEstimate = {
@@ -790,17 +993,23 @@ export const useParseStore = defineStore('parse', {
         estimated_parts: 0,
         unknown_streams: 0,
       }
-      for (const { sourceId, snapshot, partIds } of snapshots) {
+      for (const { sourceId, tree, partIds } of snapshots) {
+        // Only a single video needs an on-demand lookup. Opening a list must not fetch every part.
+        const needsTracks = !this.isBatch && tree.source.kind === 'video' && isSingleVideo(tree) &&
+          !tree.groups[0]?.items[0]?.parts[0]?.streams.length
+        const snapshot = needsTracks ? await this.singleVideoEstimateSnapshot(tree, partIds) : cloneTree(tree)
         const estimate = await selectionEstimateSize({
-          download_preset_id: options.downloadPresetId,
           source_id: sourceId,
           part_ids: partIds,
-          missing_quality_policy: options.missingQualityPolicy ?? settings.saved.missing_quality_policy,
-          media_mode: options.mediaMode ?? settings.saved.media_mode,
-          quality: options.quality ?? settings.saved.quality,
-          audio_quality: options.audioQuality ?? settings.saved.audio_quality,
-          codec: options.codec ?? settings.saved.codec,
-          media_preferences: mediaPreferences,
+          ...(options.downloadWorkflow ? { download_workflow: options.downloadWorkflow } : {
+            download_preset_id: options.downloadPresetId,
+            missing_quality_policy: options.missingQualityPolicy ?? settings.saved.missing_quality_policy,
+            media_mode: options.mediaMode ?? settings.saved.media_mode,
+            quality: options.quality ?? settings.saved.quality,
+            audio_quality: options.audioQuality ?? settings.saved.audio_quality,
+            codec: options.codec ?? settings.saved.codec,
+            media_preferences: mediaPreferences,
+          }),
         }, snapshot)
         aggregate.estimated_bytes += estimate.estimated_bytes
         aggregate.estimated_parts += estimate.estimated_parts
@@ -811,6 +1020,7 @@ export const useParseStore = defineStore('parse', {
     async submitTasksForSources(sourceIds: string[], options: CreateTaskOptions = {}) {
       const settings = useSettingsStore()
       const origin = useUiStore().activeTab
+      const cache = this.sourceCache
       const sources = uniquePartIds(sourceIds).flatMap(sourceId => {
         const tree = this.sources[sourceId]
         const partIds = [...(options.partIdsBySource?.[sourceId] ?? this.selectionBySource[sourceId] ?? [])]
@@ -825,11 +1035,12 @@ export const useParseStore = defineStore('parse', {
       const requests = sources.map(source => ({ ...source, request: taskRequest(source.sourceId, source.partIds, options, settings.saved) }))
       const failures: Array<{ message: string; detail: string }> = []
       let submitted = 0
+      const preparations = usePreparationsStore()
       for (const { sourceId, snapshot, request } of requests) {
-        try { await usePreparationsStore().submit(request, snapshot, origin); submitted++ }
+        if (cache !== this.sourceCache) break
+        try { await preparations.submit(request, snapshot, origin); submitted++ }
         catch (error) { failures.push({ message: errorMessage(error), detail: commandDiagnostic(error, `操作: 提交下载准备\n提交入口: ${origin}\n来源: ${snapshot.source.title}\n链接: ${snapshot.source.input}\n来源ID: ${sourceId}\n所选分集数: ${request.part_ids.length}\n所选分集: ${request.part_ids.join(', ')}`) }) }
       }
-      if (submitted) this.setNotice('正在添加下载任务', 'info', '查看传输')
       return { submitted, failures }
     },
     async createTasksForSources(
@@ -913,7 +1124,7 @@ export const useParseStore = defineStore('parse', {
         })
       }
     },
-    upsertSource(tree: NormalizedSourceTree) {
+    upsertSource(tree: NormalizedSourceTree, { refresh = false } = {}) {
       const sourceId = tree.source.id
       const previous = this.sources[sourceId]
       if (!previous) this.sourceEpochById[sourceId] = crypto.randomUUID()
@@ -931,8 +1142,8 @@ export const useParseStore = defineStore('parse', {
             return first ? [first.id] : []
           }
           // Only whole-video placeholders expand; explicit P selections stay scoped.
-          if (old && old.part.cid == null) return items.get(old.item.id)?.parts.map(part => part.id) ?? [id]
-          return [id]
+          if (old?.part.cid == null && currentItem) return currentItem.parts.map(part => part.id)
+          return refresh ? [] : [id]
         }))
       }
       this.sources[sourceId] = tree
@@ -947,7 +1158,23 @@ export const useParseStore = defineStore('parse', {
   },
 })
 
-const cloneTree = (tree: NormalizedSourceTree): NormalizedSourceTree => JSON.parse(JSON.stringify(tree)) as NormalizedSourceTree
+// A jump may leave gaps. Continue from the last consecutive page, including
+// pages visited earlier once the missing pages have been filled in.
+function advancePageCursor(tree: NormalizedSourceTree, pages: Record<number, string[]>) {
+  const cursor = tree.groups.find(group => group.page)?.page
+  if (!cursor) return
+  let last = cursor.page_number
+  while (pages[last + 1]) last++
+  const total = tree.source.total_count
+  if (total && tree.source.loaded_count >= total && last * cursor.page_size >= total) tree.source.has_more = false
+  for (const group of tree.groups) {
+    if (!group.page) continue
+    group.page.page_number = last
+    if (!tree.source.has_more) group.page.has_more = false
+  }
+}
+
+export const cloneTree = (tree: NormalizedSourceTree): NormalizedSourceTree => JSON.parse(JSON.stringify(tree)) as NormalizedSourceTree
 
 const indexSourceParts = (tree: NormalizedSourceTree) => {
   const parts = new Map<string, { item: NormalizedItem; part: NormalizedPart; group: NormalizedSourceTree['groups'][number]; itemIndex: number }>()
@@ -966,7 +1193,7 @@ const indexSourceParts = (tree: NormalizedSourceTree) => {
   ))
 }
 
-const taskRequest = (
+export const taskRequest = (
   sourceId: string,
   partIds: string[],
   options: CreateTaskOptions,
@@ -986,7 +1213,9 @@ const taskRequest = (
     naming_template_version: options.namingVersion ?? saved.naming_template_version ?? 2,
     naming_template: options.namingTemplate ?? saved.naming_template,
     duplicate_naming_strategy: options.duplicateNamingStrategy ?? saved.duplicate_naming_strategy,
-    ...(options.downloadPresetId
+    ...(options.downloadWorkflow
+      ? { download_workflow: options.downloadWorkflow }
+      : options.downloadPresetId
       ? { download_preset_id: options.downloadPresetId }
       : {
           archive_mode: options.archiveMode ?? saved.archive_mode,
@@ -1008,6 +1237,18 @@ const taskRequest = (
     scheduled_at: options.scheduledAt,
     speed_limit_bytes_per_second: options.speedLimitBytesPerSecond,
   }
+}
+
+function backgroundRequest(sourceId: string, options: CreateTaskOptions, saved: SettingsSnapshot) {
+  const request = taskRequest(sourceId, [], options, saved)
+  if (request.download_preset_id) {
+    const preset = saved.download_presets.find(item => item.id === request.download_preset_id)
+    if (!preset) throw new Error('下载预设已不存在，请重新选择。')
+    request.download_workflow = downloadDraft(saved, preset).workflow
+    delete request.download_preset_id
+  }
+  // Detach nested settings from Pinia once for all pages, including retries.
+  return JSON.parse(JSON.stringify(request)) as SelectionCreateTasksRequest
 }
 
 export const collectPartIds = (tree: NormalizedSourceTree): string[] =>
@@ -1032,9 +1273,12 @@ const batchPart = (tree: NormalizedSourceTree, input: string): NormalizedPart | 
     return null
   }
 
-  const requestedPart = /[?&]p=(\d+)/i.exec(input)?.[1]
-  const requestedIndex = requestedPart ? Number.parseInt(requestedPart, 10) - 1 : 0
-  return parts[requestedIndex] ?? parts[0]
+  const query = input.split('#', 1)[0].split('?')[1]
+  const params = new URLSearchParams(query)
+  const requested = params.get('p') ?? params.get('P')
+  if (requested === null) return parts[0]
+  if (!/^\d+$/.test(requested)) return null
+  return parts[Number(requested) - 1] ?? null
 }
 
 const splitParseInputs = (input: string): string[] =>

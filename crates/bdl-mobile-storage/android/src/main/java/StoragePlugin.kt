@@ -30,6 +30,11 @@ import java.io.File
 import java.io.FileInputStream
 
 @InvokeArg
+class PickDirectoryArgs {
+  var persist: Boolean = true
+}
+
+@InvokeArg
 class ClipboardTextArgs {
   lateinit var text: String
 }
@@ -86,13 +91,43 @@ class SaveImageArgs {
   ],
 )
 class StoragePlugin(private val activity: Activity) : Plugin(activity) {
+  private val muxDocuments = MuxDocuments(activity.applicationContext, this)
+
+  @Command
+  fun beginMuxDocument(invoke: Invoke) = muxCommand(invoke, muxDocuments::begin)
+
+  @Command
+  fun finishMuxDocument(invoke: Invoke) = muxCommand(invoke, muxDocuments::finish)
+
+  @Command
+  fun confirmMuxDocument(invoke: Invoke) = muxCommand(invoke, muxDocuments::confirm)
+
+  private fun muxCommand(invoke: Invoke, operation: (MuxDocumentArgs) -> JSObject) {
+    val args = try {
+      invoke.parseArgs(MuxDocumentArgs::class.java)
+    } catch (error: Exception) {
+      invoke.reject(diagnosticError(error, "媒体文档参数无效"))
+      return
+    }
+    Thread {
+      try {
+        invoke.resolve(muxDocuments.run(args, operation))
+      } catch (error: Exception) {
+        invoke.reject(diagnosticError(error, "媒体文档处理失败"))
+      }
+    }.start()
+  }
+
   @Command
   fun inspectDocument(invoke: Invoke) = documentCommand(invoke, false)
 
   @Command
   fun deleteExportDocument(invoke: Invoke) = documentCommand(invoke, true)
 
-  private fun documentCommand(invoke: Invoke, delete: Boolean) {
+  @Command
+  fun hashExportDocument(invoke: Invoke) = documentCommand(invoke, false, hash = true)
+
+  private fun documentCommand(invoke: Invoke, delete: Boolean, hash: Boolean = false) {
     val args = try { invoke.parseArgs(DocumentArgs::class.java) } catch (error: Exception) {
       invoke.reject(diagnosticError(error, "文件参数无效")); return
     }
@@ -128,6 +163,18 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
         }
         val result = JSObject()
         result.put("document", document ?: org.json.JSONObject.NULL)
+        if (hash && document != null) {
+          val digest = java.security.MessageDigest.getInstance("SHA-256")
+          checkNotNull(activity.contentResolver.openInputStream(uri)).use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+              val count = input.read(buffer)
+              if (count < 0) break
+              digest.update(buffer, 0, count)
+            }
+          }
+          result.put("sha256", digest.digest().joinToString("") { "%02x".format(it) })
+        }
         invoke.resolve(result)
       } catch (error: SecurityException) {
         invoke.reject(diagnosticError(error, "保存目录权限已失效或没有删除权限，请重新选择目录；任务记录已保留"))
@@ -309,19 +356,17 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun pickDirectory(invoke: Invoke) {
     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-    intent.addFlags(
-      Intent.FLAG_GRANT_READ_URI_PERMISSION or
-        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
-        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
-    )
+    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+    if (invoke.parseArgs(PickDirectoryArgs::class.java).persist) {
+      intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+    }
     startActivityForResult(invoke, intent, "pickDirectoryResult")
   }
 
   @ActivityCallback
   fun pickDirectoryResult(invoke: Invoke, result: ActivityResult) {
     if (result.resultCode == Activity.RESULT_CANCELED) {
-      invoke.reject("已取消选择保存目录")
+      invoke.resolve(JSObject())
       return
     }
     if (result.resultCode != Activity.RESULT_OK) {
@@ -339,10 +384,14 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     try {
       val takeFlags =
         data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-      activity.contentResolver.takePersistableUriPermission(treeUri, takeFlags)
+      if (invoke.parseArgs(PickDirectoryArgs::class.java).persist) {
+        activity.contentResolver.takePersistableUriPermission(treeUri, takeFlags)
+      }
+      val directory = JSObject()
+      directory.put("tree_uri", treeUri.toString())
+      directory.put("display_name", displayName(treeUri))
       val response = JSObject()
-      response.put("tree_uri", treeUri.toString())
-      response.put("display_name", displayName(treeUri))
+      response.put("directory", directory)
       invoke.resolve(response)
     } catch (error: Exception) {
       invoke.reject(diagnosticError(error, "无法保存目录访问权限"))
@@ -417,17 +466,16 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
-  private fun export(args: ExportFileArgs): JSObject {
-    val source = File(args.sourcePath)
-    require(source.isFile) { "待导出的文件不存在" }
+  internal data class ExportPlan(
+    val parent: Uri,
+    val relativePath: String,
+    val finalName: String,
+    val overwritten: Uri?,
+    val skipped: Uri?
+  )
 
-    val parts = args.relativePath
-      .replace('\\', '/')
-      .split('/')
-      .filter { it.isNotBlank() && it != "." }
-    require(parts.isNotEmpty() && parts.none { it == ".." }) { "导出相对路径无效" }
-
-    val treeUri = Uri.parse(args.treeUri)
+  internal fun planExport(treeUri: Uri, relativePath: String, strategy: String): ExportPlan {
+    val parts = relativeParts(relativePath)
     var parent = treeRoot(treeUri)
     for (segment in parts.dropLast(1)) {
       parent = ensureDirectory(treeUri, parent, segment)
@@ -435,21 +483,26 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
 
     val requestedName = parts.last()
     val existing = findChild(treeUri, parent, requestedName)
-    if (args.duplicateNamingStrategy == "skip_existing" && existing != null) {
-      return exportResponse(
-        "skipped_existing",
-        parts.dropLast(1).plus(requestedName).joinToString("/"),
-        existing
-      )
-    }
-
-    val finalName = when (args.duplicateNamingStrategy) {
-      "append_suffix" -> availableName(treeUri, parent, requestedName)
+    val finalName = when (strategy) {
+      "append_suffix" -> if (existing == null) requestedName else availableName(treeUri, parent, requestedName)
       "overwrite_existing", "skip_existing" -> requestedName
       else -> throw IllegalArgumentException("未知重名处理策略")
     }
-    val overwritten =
-      if (args.duplicateNamingStrategy == "overwrite_existing") existing else null
+    return ExportPlan(
+      parent, parts.dropLast(1).plus(finalName).joinToString("/"), finalName,
+      existing.takeIf { strategy == "overwrite_existing" },
+      existing.takeIf { strategy == "skip_existing" }
+    )
+  }
+
+  private fun export(args: ExportFileArgs): JSObject {
+    val source = File(args.sourcePath)
+    require(source.isFile) { "待导出的文件不存在" }
+
+    val treeUri = Uri.parse(args.treeUri)
+    val (parent, relativePath, finalName, overwritten, skipped) =
+      planExport(treeUri, args.relativePath, args.duplicateNamingStrategy)
+    if (skipped != null) return exportResponse("skipped_existing", relativePath, skipped)
     val tempName = ".bdl-${System.nanoTime()}.tmp"
     val tempUri = DocumentsContract.createDocument(
       activity.contentResolver,
@@ -491,7 +544,7 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
       }
       return exportResponse(
         "exported",
-        parts.dropLast(1).plus(finalName).joinToString("/"),
+        relativePath,
         finalUri
       )
     } finally {
@@ -586,8 +639,11 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
 
   private fun resolveExportDocument(args: OpenExportArgs): Uri {
     args.documentUri?.takeIf { it.isNotBlank() }?.let { return Uri.parse(it) }
-    val treeUri = Uri.parse(args.treeUri)
-    val parts = relativeParts(args.relativePath)
+    return resolveExportPath(Uri.parse(args.treeUri), args.relativePath)
+  }
+
+  internal fun resolveExportPath(treeUri: Uri, relativePath: String): Uri {
+    val parts = relativeParts(relativePath)
     var parent = treeRoot(treeUri)
     for (segment in parts.dropLast(1)) {
       parent = findChild(treeUri, parent, segment)
@@ -671,7 +727,7 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     ) ?: throw IllegalStateException("无法创建导出目录：$name")
   }
 
-  private fun findChild(treeUri: Uri, parent: Uri, name: String): Uri? {
+  internal fun findChild(treeUri: Uri, parent: Uri, name: String, requireListing: Boolean = false): Uri? {
     val parentId = DocumentsContract.getDocumentId(parent)
     val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
     val columns = arrayOf(
@@ -679,7 +735,10 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
       DocumentsContract.Document.COLUMN_DISPLAY_NAME
     )
     activity.contentResolver.query(children, columns, null, null, null).use { cursor ->
-      if (cursor == null) return null
+      if (cursor == null) {
+        if (requireListing) throw java.io.IOException("无法读取保存目录")
+        return null
+      }
       val idIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
       val nameIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
       while (cursor.moveToNext()) {
@@ -692,7 +751,6 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   private fun availableName(treeUri: Uri, parent: Uri, requestedName: String): String {
-    if (findChild(treeUri, parent, requestedName) == null) return requestedName
     val dot = requestedName.lastIndexOf('.')
     val hasExtension = dot > 0 && dot < requestedName.length - 1
     val stem = if (hasExtension) requestedName.substring(0, dot) else requestedName
@@ -727,7 +785,7 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     return null
   }
 
-  private fun mimeType(fileName: String): String {
+  internal fun mimeType(fileName: String): String {
     val extension = fileName.substringAfterLast('.', "").lowercase()
     if (extension == "m4s") return "audio/mp4"
     if (extension == "mp3") return "audio/mpeg"
@@ -737,7 +795,7 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
       ?: "application/octet-stream"
   }
 
-  private fun exportResponse(outcome: String, relativePath: String, uri: Uri): JSObject {
+  internal fun exportResponse(outcome: String, relativePath: String, uri: Uri): JSObject {
     val response = JSObject()
     response.put("outcome", outcome)
     response.put("relative_path", relativePath)

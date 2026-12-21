@@ -53,13 +53,21 @@ impl AppState {
                 message: "页码必须大于 0。".into(),
             });
         }
+        let page_size = tree
+            .groups
+            .iter()
+            .find_map(|group| group.page.as_ref())
+            .ok_or_else(|| BdlError::Planning {
+                message: "来源没有分页状态。".into(),
+            })?
+            .page_size;
         let request = bdl_core::resolver::paged::PageRequest {
             page_number,
-            page_size: 20,
+            page_size,
         };
         let operation = self.parse_control.begin(operation_id, "load_page");
         operation.target(format!(
-            "source_id={} page_number={page_number} page_size=20",
+            "source_id={} page_number={page_number} page_size={page_size}",
             tree.source.id.0
         ));
         let page = operation
@@ -105,7 +113,7 @@ impl AppState {
         options: &DownloadOptions,
         context: &PreparationContext,
         mode: SelectionPreparation,
-        progress: impl Fn(usize, usize) -> BdlResult<()>,
+        mut progress: Option<&mut crate::preparation::PreparationTurn<'_>>,
     ) -> BdlResult<PreparedSelection> {
         let mut part_ids = normalize_selected_part_ids(&tree, selected);
         let resolution = DownloadResolution::for_selection(mode, options);
@@ -113,7 +121,9 @@ impl AppState {
         let mut prepared_for_enqueue = std::collections::HashSet::new();
         let updated = !requests.is_empty();
         let total = requests.len();
-        progress(0, total)?;
+        if let Some(turn) = &mut progress {
+            turn.progress(self, 0, total).await?;
+        }
         let operation = self
             .parse_control
             .begin(&context.operation_id, "prepare_selection");
@@ -163,7 +173,9 @@ impl AppState {
                 prepared_for_enqueue.extend(hydrated_ids.iter().cloned());
             }
             remap_selected_part_ids(&mut part_ids, &request.part_id, &hydrated_ids);
-            progress(index + 1, total)?;
+            if let Some(turn) = &mut progress {
+                turn.progress(self, index + 1, total).await?;
+            }
         }
         self.check_account_revision(context.account_revision)?;
         Ok(PreparedSelection {

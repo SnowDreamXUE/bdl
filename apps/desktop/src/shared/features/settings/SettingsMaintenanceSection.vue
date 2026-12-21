@@ -7,9 +7,7 @@ import UiSelect from '../../ui/Select.vue';
 import UiTextField from '../../ui/TextField.vue';
 import { logLevelOptions, proxyModeOptions } from './settingsCatalog';
 import type { SettingsForm } from './useSettingsForm';
-import { useFileRemoval } from '../transfer/useFileRemoval';
-import FileRemovalDialog from '../transfer/FileRemovalDialog.vue';
-import { maintenanceTempPreview } from '../../api/tauri';
+import StorageCleanup from './StorageCleanup.vue';
 import LogMaintenance from './LogMaintenance.vue';
 import UiInlineNotice from '../../ui/InlineNotice.vue';
 import { useDiagnosticExport } from '../diagnostics/useDiagnosticExport';
@@ -20,7 +18,6 @@ const { form, desktopPaths = true, group } = defineProps<{
   group: 'network' | 'storage';
 }>();
 const { settings, settingsProxyMode, settingsProxyDescription, settingsProxyUrl, settingsLogLevel, settingsDataDir } = form;
-const cleanup = useFileRemoval('temp', maintenanceTempPreview, (token) => settings.cleanupTemp(token));
 const {
   busy: diagnosticsBusy, folderReady, notice: diagnosticNotice, noticeTone: diagnosticNoticeTone,
   run: exportDiagnostics,
@@ -30,9 +27,9 @@ const {
 <template>
   <section class="settings-block" :class="{ 'desktop-maintenance': desktopPaths }">
     <SettingsCard v-if="group === 'network'" title="连接方式">
-      <UiSelect v-model="settingsProxyMode" label="下载代理" :options="proxyModeOptions" :helper="settingsProxyDescription" />
-      <UiTextField v-if="settingsProxyMode === 'custom'" v-model="settingsProxyUrl" label="代理地址" placeholder="例如 http://127.0.0.1:7890" :error="settings.proxySettingsError ?? undefined" />
-      <p class="settings-note">保存后用于新启动的下载{{ desktopPaths ? '和桌面应用更新' : '' }}。</p>
+      <UiSelect v-model="settingsProxyMode" label="代理模式" :options="proxyModeOptions" :helper="settingsProxyDescription" />
+      <UiTextField v-if="settingsProxyMode === 'custom'" v-model="settingsProxyUrl" data-setting="proxy-address" label="代理地址" placeholder="例如 http://127.0.0.1:7890" :error="settings.proxySettingsError ?? undefined" />
+      <p class="settings-note">保存后用于新发起的解析、下载{{ desktopPaths ? '和桌面应用更新' : '' }}。</p>
     </SettingsCard>
     <SettingsCard v-if="desktopPaths && group === 'storage'" title="应用数据">
       <div class="directory-row">
@@ -49,16 +46,7 @@ const {
       <p v-if="desktopPaths" class="settings-note">数据目录影响任务库、账户摘要和维护文件，修改后下次启动生效。</p>
     </SettingsCard>
     <template v-if="group === 'storage'">
-      <SettingsCard title="清理空间">
-        <div class="maintenance-actions">
-          <UiButton class="maintenance-action" variant="secondary" :disabled="settings.loading || settings.saving" @click="settings.cleanupCache">
-            <UIcon name="i-tabler-database-off" class="size-4" aria-hidden="true" />清理缓存
-          </UiButton>
-          <UiButton class="maintenance-action" variant="secondary" :disabled="settings.loading || settings.saving" @click="cleanup.show()">
-            <UIcon name="i-tabler-eraser" class="size-4" aria-hidden="true" />清理临时文件
-          </UiButton>
-        </div>
-      </SettingsCard>
+      <StorageCleanup :disabled="settings.loading || settings.saving" />
       <SettingsCard title="日志管理">
         <UiSelect v-model="settingsLogLevel" label="任务日志级别" :options="logLevelOptions" />
         <LogMaintenance />
@@ -80,7 +68,6 @@ const {
         <UiInlineNotice v-if="diagnosticNotice" :tone="diagnosticNoticeTone">{{ diagnosticNotice }}</UiInlineNotice>
       </SettingsCard>
     </template>
-    <FileRemovalDialog :controller="cleanup" />
   </section>
 </template>
 

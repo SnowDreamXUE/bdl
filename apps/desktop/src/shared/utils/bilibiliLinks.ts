@@ -1,19 +1,17 @@
+import shortLinkHostsText from '../../../../../crates/bdl-core/src/short-link-hosts.txt?raw'
 import type { AccountLibraryFolderKind, DownloadTask, NormalizedItem } from '../api/dto'
 
-const SHARE_URL_PATTERN = /https?:\/\/[^\s<>"'`]+/gi
+const SHORT_LINK_HOSTS = new Set(shortLinkHostsText.trim().split(/\r?\n/))
+const SHARE_URL_PATTERN = /https?:\/\/[^\s<>"'`]+|(?:^|\s)([a-z0-9.-]+\.[a-z0-9-]+)\/[^\s<>"'`]+/gi
 const INPUT_ID_PATTERN = /BV[0-9A-Za-z]{10}|[aA][vV]\d+/g
 const TRAILING_SHARE_PUNCTUATION = /[,.;!?)\]}，。；！？、）】》」』]+$/u
-
-const isShortLinkHost = (host: string): boolean =>
-  host === 'b23.tv' || host === 'www.b23.tv' || host === 'bili2233.cn'
 
 const isBilibiliHost = (host: string): boolean => {
   const normalized = host.toLowerCase()
   return (
     normalized === 'bilibili.com' ||
     normalized.endsWith('.bilibili.com') ||
-    normalized.endsWith('.b23.tv') ||
-    isShortLinkHost(normalized)
+    SHORT_LINK_HOSTS.has(normalized)
   )
 }
 
@@ -25,7 +23,9 @@ export const extractBilibiliInputs = (text: string): string[] => {
     const index = match.index ?? 0
     const raw = match[0]
     urlRanges.push({ start: index, end: index + raw.length })
-    const candidate = raw.replace(TRAILING_SHARE_PUNCTUATION, '')
+    const bareHost = match[1]
+    const link = raw.trimStart().replace(TRAILING_SHARE_PUNCTUATION, '')
+    const candidate = bareHost ? `https://${link}` : link
     try {
       const url = new URL(candidate)
       if (isBilibiliHost(url.hostname)) candidates.push({ index, value: candidate })
@@ -49,21 +49,6 @@ export const extractBilibiliInputs = (text: string): string[] => {
 
   candidates.sort((left, right) => left.index - right.index)
   return Array.from(new Set(candidates.map((candidate) => candidate.value)))
-}
-
-export const isSingleVideoInput = (input: string): boolean => {
-  const value = input.trim()
-  if (/^(BV[0-9A-Za-z]{10}|av\d+)$/i.test(value)) return true
-  try {
-    const url = new URL(value)
-    if (!['http:', 'https:'].includes(url.protocol)) return false
-    if (isShortLinkHost(url.hostname)) return url.pathname.length > 1
-    return ['bilibili.com', 'www.bilibili.com', 'm.bilibili.com'].includes(url.hostname)
-      && (/^\/video\/(BV[0-9A-Za-z]{10}|av\d+)\/?$/i.test(url.pathname)
-        || (/^\/(list\/)?watchlater\/?$/.test(url.pathname) && /^BV[0-9A-Za-z]{10}$/i.test(url.searchParams.get('bvid') ?? '')))
-  } catch {
-    return false
-  }
 }
 
 export const bilibiliUserUrl = (mid: string | number | null | undefined): string | null => {

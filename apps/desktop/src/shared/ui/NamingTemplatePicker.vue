@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 import type { NamingPreset } from '../api/dto';
 import { builtinNamingPresets, previewTemplate, sameNamingTemplate } from '../stores/settings';
+import { usePhoneLayout } from './phoneLayout';
 import UiSelect from './Select.vue';
 
 const model = defineModel<string>({ required: true });
@@ -14,9 +15,10 @@ const props = withDefaults(
   }>(),
   { extension: 'mp4', disabled: false },
 );
+const phone = usePhoneLayout();
 const selectedId = ref('');
 const choices = computed(() => [...builtinNamingPresets(), ...props.presets].map((preset) => ({
-  label: preset.name,
+  label: phone.value && preset.id === 'builtin-grouped' ? '分组 / 父级' : preset.name,
   value: preset.id,
   template: preset.template,
   version: preset.template_version ?? (2 as const),
@@ -54,7 +56,7 @@ defineExpose({
       <UiSelect v-model="selected" label="命名预设" :options="options" :disabled="disabled" />
       <slot name="actions" />
     </div>
-    <p class="m-0 text-xs leading-5 wrap-anywhere text-(--color-muted)">
+    <p class="naming-preview m-0 text-xs leading-5 wrap-anywhere text-(--color-muted)">
       文件名预览：<code>{{ previewTemplate(model, extension, version) }}</code>
     </p>
   </div>
@@ -72,4 +74,5 @@ defineExpose({
 .naming-preset-row.has-actions {
   grid-template-columns: minmax(0, 1fr) auto;
 }
+
 </style>

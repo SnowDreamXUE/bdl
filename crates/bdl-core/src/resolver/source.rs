@@ -5,7 +5,7 @@ use bpi_rs::BpiClient;
 
 use crate::error::{BdlError, BdlResult};
 use crate::ids::ItemId;
-use crate::input::{ClassifiedInput, classify_input, is_short_link_host};
+use crate::input::{ClassifiedInput, classify_input};
 use crate::model::{NormalizedItem, NormalizedSourceTree, SourceKind};
 use crate::resolver::Resolver;
 use crate::resolver::bangumi::BangumiResolver;
@@ -17,6 +17,7 @@ use crate::resolver::favorite::{FavoriteResolver, favorite_media_id_from_url};
 use crate::resolver::paged::{PageRequest, append_source_page};
 use crate::resolver::uploader::UploaderResolver;
 use crate::resolver::video::VideoResolver;
+use crate::settings::ProxyMode;
 
 use super::ResolveOptions;
 use super::pacing::{ResolveGate, ResolvePolicy};
@@ -332,90 +333,18 @@ impl SourceResolver {
 
     /// Expand a share link before dispatching to a source-specific resolver.
     pub async fn expand_short_url(&self, input: &str) -> BdlResult<ClassifiedInput> {
-        use bpi_rs::transport::observer::RequestObserver;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|error| crate::error::bpi_error(error))?;
-        let mut url = url::Url::parse(input).map_err(|_| source_error("invalid short link"))?;
-        url.set_scheme("https")
-            .map_err(|_| source_error("invalid short link scheme"))?;
-        for _ in 0..5 {
-            validate_redirect_target(&url)?;
-            if let Ok(classified) = classify_input(url.as_str())
-                && !matches!(classified, ClassifiedInput::ShortUrl(_))
-            {
-                return Ok(classified);
-            }
-            if !url.host_str().is_some_and(is_short_link_host) {
-                return Err(source_error(
-                    "short link did not resolve to a supported source",
-                ));
-            }
-            let mut permit = if let Some(guard) = &self.http_guard {
-                Some(
-                    guard
-                        .before()
-                        .await
-                        .map_err(|error| crate::error::bpi_error(error))?,
-                )
-            } else {
-                None
-            };
-            let response = client
-                .get(url.clone())
-                .send()
-                .await
-                .map_err(|error| crate::error::bpi_error(error))?;
-            if let Some(permit) = &mut permit {
-                permit
-                    .observe(response.status().as_u16(), response.headers(), &[])
-                    .map_err(|error| crate::error::bpi_error(error))?;
-            }
-            if !response.status().is_redirection() {
-                return Err(source_error(
-                    "short link requires an HTTP redirect; verification pages are not followed",
-                ));
-            }
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| source_error("short link has no valid redirect target"))?;
-            url = url
-                .join(location)
-                .map_err(|_| source_error("invalid redirect URL"))?;
-        }
-        validate_redirect_target(&url)?;
-        let classified = classify_input(url.as_str())?;
-        if matches!(classified, ClassifiedInput::ShortUrl(_)) {
-            return Err(source_error("short link exceeded five redirects"));
-        }
-        Ok(classified)
+        self.expand_short_url_with_proxy(input, ProxyMode::Direct, None)
+            .await
     }
-}
 
-fn validate_redirect_target(url: &url::Url) -> BdlResult<()> {
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port_or_known_default() != Some(443)
-        || !url.host_str().is_some_and(|host| {
-            is_short_link_host(host)
-                || matches!(
-                    host,
-                    "bilibili.com" | "www.bilibili.com" | "m.bilibili.com" | "space.bilibili.com"
-                )
-        })
-    {
-        return Err(source_error(
-            "short link redirected outside supported Bilibili HTTPS hosts",
-        ));
+    pub async fn expand_short_url_with_proxy(
+        &self,
+        input: &str,
+        proxy_mode: ProxyMode,
+        proxy_url: Option<&str>,
+    ) -> BdlResult<ClassifiedInput> {
+        crate::short_links::expand(input, proxy_mode, proxy_url, self.http_guard.as_deref()).await
     }
-    Ok(())
 }
 
 fn source_error(message: &str) -> BdlError {
@@ -499,6 +428,7 @@ fn merge_item_parts(
     // Keep the list's item identity, title and position for naming and selection.
     item.owner_name = item.owner_name.take().or(loaded.owner_name);
     item.owner_mid = item.owner_mid.or(loaded.owner_mid);
+    item.owner_avatar_url = item.owner_avatar_url.take().or(loaded.owner_avatar_url);
     item.publish_date = item.publish_date.take().or(loaded.publish_date);
     item.cover_url = item.cover_url.take().or(loaded.cover_url);
     let index = item.nfo_metadata.index;
@@ -515,28 +445,6 @@ mod tests {
     use super::*;
     use crate::ids::PartId;
     use crate::planner::{DownloadOptions, plan_selected_parts};
-
-    #[test]
-    fn short_link_redirect_policy_rejects_external_hosts_credentials_and_downgrades() {
-        for target in [
-            "https://www.bilibili.com/video/BV1ZA411g7Sb",
-            "https://b23.tv/abc",
-            "https://bili2233.cn/abc",
-            "https://space.bilibili.com/123",
-        ] {
-            validate_redirect_target(&url::Url::parse(target).unwrap()).unwrap();
-        }
-        for target in [
-            "http://www.bilibili.com/video/x",
-            "https://www.bilibili.com.evil.example/x",
-            "https://bili2233.cn.example/x",
-            "https://user:secret@b23.tv/abc",
-            "https://b23.tv:444/abc",
-            "https://127.0.0.1/x",
-        ] {
-            assert!(validate_redirect_target(&url::Url::parse(target).unwrap()).is_err());
-        }
-    }
 
     fn item(id: &str, part_id: &str, playable: bool) -> NormalizedItem {
         let streams = if playable {

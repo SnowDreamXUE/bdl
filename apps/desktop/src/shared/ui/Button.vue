@@ -33,7 +33,8 @@ const sizeClass = computed(() => `size-${size}`);
 
 <style scoped>
 .ui-button {
-  border-radius: var(--radius-6);
+  border-radius: var(--radius-action);
+  padding-inline: 0.875rem;
   min-width: 4.75rem;
   min-height: var(--height-button);
   justify-content: center;
@@ -44,16 +45,26 @@ const sizeClass = computed(() => `size-${size}`);
 }
 
 .ui-button.variant-primary {
-  background: var(--color-accent);
-  color: var(--color-on-accent);
+  background: var(--color-primary-button);
+  color: #fff;
+  font-weight: 600;
 }
 
 .ui-button.variant-primary:hover:not(:disabled) {
-  background: var(--color-accent-strong);
+  background: var(--color-primary-button-hover);
+}
+
+:root[data-theme='dark'] .ui-button.variant-primary {
+  color: var(--color-on-accent);
+}
+
+:root[data-theme='dark'] .ui-button.variant-primary:not(:disabled) {
+  background-image: linear-gradient(120deg, rgb(255 255 255 / 18%), transparent 80%);
+  box-shadow: inset 0 1px rgb(255 255 255 / 26%), 0 3px 14px rgb(251 114 153 / 18%);
 }
 
 .ui-button.variant-secondary {
-  border: 0.0625rem solid var(--color-border);
+  border: 0.0625rem solid var(--workspace-edge);
   color: var(--color-text);
   background: var(--ui-bg);
 }
@@ -64,23 +75,28 @@ const sizeClass = computed(() => `size-${size}`);
 
 .ui-button.variant-secondary:hover:not(:disabled),
 .ui-button.variant-ghost:hover:not(:disabled) {
-  background: var(--color-hover-surface);
+  background: var(--color-accent-faint);
+  color: var(--color-accent-strong);
 }
 
 .ui-button.variant-secondary:hover:not(:disabled) {
-  border-color: var(--color-border-strong);
+  border-color: var(--color-accent);
 }
 
 .ui-button.variant-danger {
   background: var(--color-danger);
-  color: var(--color-on-accent);
+  color: var(--color-on-danger);
+}
+
+.ui-button.variant-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-danger) 90%, var(--color-text-strong));
 }
 
 .ui-button.size-compact {
   min-width: 0;
   min-height: 1.75rem;
   height: 1.75rem;
-  padding-inline: var(--space-8);
+  padding-inline: var(--space-12);
   font-size: var(--font-12);
 }
 </style>

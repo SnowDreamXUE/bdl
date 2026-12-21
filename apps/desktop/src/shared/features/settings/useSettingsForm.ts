@@ -107,6 +107,7 @@ export function useSettingsForm() {
     get: () => String(settings.draft.concurrent_tasks),
     set: (value: string) => settings.setConcurrentTasks(value),
   });
+  const customIntervalSelected = ref(false);
   const taskStartInterval = ref(String(settings.draft.task_start_interval_seconds));
   const taskStartIntervalError = computed(() => {
     const value = taskStartInterval.value.trim();
@@ -193,16 +194,6 @@ export function useSettingsForm() {
     get: () => settings.draft.data_dir ?? '',
     set: (value: string) => settings.setDataDir(value),
   });
-  const settingsDuplicateDescription = computed(() => {
-    if (settings.draft.duplicate_naming_strategy === 'skip_existing') {
-      return '同名文件已下载完成时会跳过，未下完的文件可以继续下载。';
-    }
-    if (settings.draft.duplicate_naming_strategy === 'overwrite_existing') {
-      return '新文件会替换旧文件。替换过程中若意外退出，旧文件可能损坏。';
-    }
-    return '保留旧文件，新文件名会加上 (1)、(2) 等序号。';
-  });
-
   const applyPlatformSettingsConstraints = () => {
     if (!isAndroidPlatform()) return;
     if (settings.draft.embed_cover) {
@@ -220,6 +211,7 @@ export function useSettingsForm() {
   const resetSettingsDraft = () => {
     settings.resetDraft();
     applyPlatformSettingsConstraints();
+    customIntervalSelected.value = false;
     taskStartInterval.value = String(settings.draft.task_start_interval_seconds);
     settingsGlobalSpeedLimitMb.value = toMbPerSecondInput(settings.draft.global_speed_limit_bytes_per_second);
   };
@@ -227,6 +219,7 @@ export function useSettingsForm() {
   const restoreDefaultSettings = () => {
     settings.restoreDefaults();
     applyPlatformSettingsConstraints();
+    customIntervalSelected.value = false;
     taskStartInterval.value = String(settings.draft.task_start_interval_seconds);
     settingsGlobalSpeedLimitMb.value = toMbPerSecondInput(settings.draft.global_speed_limit_bytes_per_second);
   };
@@ -234,6 +227,7 @@ export function useSettingsForm() {
   const saveSettings = async () => {
     if (settingsGlobalSpeedLimitError.value || taskStartIntervalError.value) return;
     await settings.save();
+    customIntervalSelected.value = false;
     taskStartInterval.value = String(settings.draft.task_start_interval_seconds);
     settingsGlobalSpeedLimitMb.value = toMbPerSecondInput(settings.draft.global_speed_limit_bytes_per_second);
   };
@@ -243,6 +237,7 @@ export function useSettingsForm() {
   onMounted(async () => {
     await settings.ensureLoaded();
     applyPlatformSettingsConstraints();
+    customIntervalSelected.value = false;
     taskStartInterval.value = String(settings.draft.task_start_interval_seconds);
     settingsGlobalSpeedLimitMb.value = toMbPerSecondInput(settings.draft.global_speed_limit_bytes_per_second);
   });
@@ -266,6 +261,7 @@ export function useSettingsForm() {
     settingsDuplicateNamingStrategy,
     settingsNamingTemplate,
     settingsConcurrentTasks,
+    customIntervalSelected,
     taskStartInterval,
     taskStartIntervalError,
     updateTaskStartInterval,
@@ -287,7 +283,6 @@ export function useSettingsForm() {
     settingsProxyDescription,
     settingsLogLevel,
     settingsDataDir,
-    settingsDuplicateDescription,
     resetNamingTemplate,
     resetSettingsDraft,
     restoreDefaultSettings,

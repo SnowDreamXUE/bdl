@@ -13,18 +13,20 @@ use crate::ids::{GroupId, ItemId, PartId, SourceId};
 use crate::input::ClassifiedInput;
 use crate::model::{
     AssetKind, FetchPolicy, NormalizedGroup, NormalizedItem, NormalizedPart, NormalizedSourceTree,
-    PageState, SourceKind, SourceSummary,
+    PageState, SourceKind, SourceSummary, VideoListStructure,
 };
 
 const FAVORITE_API_MAX_PAGE_SIZE: u32 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedFavoriteVideo {
+    pub list_structure: Option<VideoListStructure>,
     pub aid: u64,
     pub bvid: String,
     pub title: String,
     pub owner_mid: u64,
     pub owner_name: Option<String>,
+    pub owner_avatar_url: Option<String>,
     pub publish_date: Option<String>,
     pub cover_url: Option<String>,
     pub duration_seconds: Option<u64>,
@@ -178,11 +180,17 @@ impl ResolvedFavoriteVideo {
     fn from_media(media: FavListMedia) -> Option<Self> {
         let bvid = media.bvid.or(media.bv_id)?;
         Some(Self {
+            list_structure: match (media.type_name, media.page) {
+                (21, _) => Some(VideoListStructure::Collection),
+                (2, Some(count)) if count > 1 => Some(VideoListStructure::MultiPart { count }),
+                _ => None,
+            },
             aid: media.id,
             bvid,
             title: media.title,
             owner_mid: media.upper.mid,
             owner_name: non_empty(media.upper.name),
+            owner_avatar_url: non_empty(media.upper.face),
             publish_date: bilibili_publish_date(media.pubtime),
             cover_url: non_empty(media.cover),
             duration_seconds: Some(media.duration as u64),
@@ -239,6 +247,7 @@ fn normalized_tree_from_page(
 
     NormalizedSourceTree {
         source: SourceSummary {
+            cover_url: None,
             id: SourceId(format!("favorite:{}", page.media_id)),
             kind: SourceKind::Favorite,
             input: input_override.unwrap_or_else(|| format!("favorite:{}", page.media_id)),
@@ -248,6 +257,8 @@ fn normalized_tree_from_page(
             has_more: page.has_more,
         },
         groups: vec![NormalizedGroup {
+            section_count: None,
+            section_cover_url: None,
             id: GroupId(format!("group:favorite:{}", page.media_id)),
             kind: "favorite".to_owned(),
             title,
@@ -261,6 +272,8 @@ fn map_video_item(media_id: u64, video: ResolvedFavoriteVideo, index: usize) -> 
     let video_key = format!("favorite:{media_id}:{}", video.bvid);
 
     NormalizedItem {
+        statistics: None,
+        list_structure: video.list_structure,
         episode_number: None,
         collection: None,
         nfo_metadata: crate::nfo::NfoMetadata {
@@ -270,6 +283,7 @@ fn map_video_item(media_id: u64, video: ResolvedFavoriteVideo, index: usize) -> 
         id: ItemId(format!("item:{video_key}")),
         title: video.title.clone(),
         owner_name: video.owner_name.clone(),
+        owner_avatar_url: video.owner_avatar_url,
         owner_mid: Some(video.owner_mid),
         publish_date: video.publish_date,
         cover_url: video.cover_url.clone(),

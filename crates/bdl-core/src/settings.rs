@@ -38,19 +38,32 @@ impl ProxyMode {
         match self {
             Self::System => Ok(builder),
             Self::Direct => Ok(builder.no_proxy()),
-            Self::Custom => {
-                let address = required_proxy_url(proxy_url)?;
-                validate_proxy_url(Some(address))?;
-                let proxy = reqwest::Proxy::all(address).map_err(|_| {
-                    crate::error::BdlError::classified(
-                        crate::public_error::ErrorCode::SettingsProxyInvalid,
-                        "代理地址无效。",
-                    )
-                })?;
-                Ok(builder.proxy(proxy))
-            }
+            Self::Custom => Ok(builder.proxy(custom_proxy(proxy_url)?)),
         }
     }
+
+    pub fn configure_bilibili_client(
+        self,
+        builder: bpi_rs::client::BpiClientBuilder,
+        proxy_url: Option<&str>,
+    ) -> BdlResult<bpi_rs::client::BpiClientBuilder> {
+        match self {
+            Self::System => Ok(builder.no_proxy(false)),
+            Self::Direct => Ok(builder.no_proxy(true)),
+            Self::Custom => Ok(builder.no_proxy(true).proxy(custom_proxy(proxy_url)?)),
+        }
+    }
+}
+
+fn custom_proxy(proxy_url: Option<&str>) -> BdlResult<reqwest::Proxy> {
+    let address = required_proxy_url(proxy_url)?;
+    validate_proxy_url(Some(address))?;
+    reqwest::Proxy::all(address).map_err(|_| {
+        crate::error::BdlError::classified(
+            crate::public_error::ErrorCode::SettingsProxyInvalid,
+            "代理地址无效。",
+        )
+    })
 }
 
 fn legacy_settings_schema_version() -> u16 {
@@ -60,6 +73,7 @@ fn legacy_settings_schema_version() -> u16 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParseRules {
+    pub auto_parse: bool,
     #[serde(alias = "cooldown_min_seconds")]
     pub interval_seconds: u64,
 }
@@ -67,7 +81,8 @@ pub struct ParseRules {
 impl Default for ParseRules {
     fn default() -> Self {
         Self {
-            interval_seconds: 1,
+            auto_parse: false,
+            interval_seconds: 2,
         }
     }
 }
@@ -113,12 +128,15 @@ pub struct AppSettings {
     pub usage_notice_acknowledged: bool,
     pub auto_check_updates: bool,
     pub theme_preference: String,
+    pub tray_enabled: bool,
+    pub close_to_tray: bool,
     pub download_dir: Option<String>,
     pub document_tree_output: Option<DocumentTreeDirectory>,
     pub parse_rules: ParseRules,
     pub naming_template: String,
     pub naming_template_version: u8,
     pub naming_presets: Vec<NamingPreset>,
+    #[serde(default)]
     pub download_presets: Vec<crate::workflow::DownloadPreset>,
     pub selected_download_preset: String,
     pub quality: String,
@@ -154,19 +172,21 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            settings_schema_version: 4,
+            settings_schema_version: 5,
             clipboard_monitor_enabled: false,
             usage_notice_acknowledged: false,
             auto_check_updates: false,
             theme_preference: "system".to_owned(),
+            tray_enabled: false,
+            close_to_tray: false,
             download_dir: None,
             document_tree_output: None,
             parse_rules: ParseRules::default(),
             naming_template: DEFAULT_NAMING_TEMPLATE.to_owned(),
             naming_template_version: NAMING_VERSION,
             naming_presets: Vec::new(),
-            download_presets: Vec::new(),
-            selected_download_preset: String::new(),
+            download_presets: crate::workflow::builtin_presets(),
+            selected_download_preset: "video".into(),
             quality: "best".to_owned(),
             archive_mode: "fast".to_owned(),
             archive_assets: ArchiveAssetSelection::all(),
@@ -189,7 +209,7 @@ impl Default for AppSettings {
             log_level: "info".to_owned(),
             data_dir: None,
             concurrent_tasks: 1,
-            task_start_interval_seconds: 1,
+            task_start_interval_seconds: 3,
             retry_count: 3,
             segment_count: 4,
             global_speed_limit_bytes_per_second: None,
@@ -199,8 +219,53 @@ impl Default for AppSettings {
     }
 }
 
+// Only normalize saved preferences. Queued tasks keep their original selections.
+fn remove_sdr_preference(
+    quality: &mut String,
+    preferences: &mut crate::media_preferences::MediaPreferences,
+) {
+    if quality.trim().eq_ignore_ascii_case("sdr") {
+        *quality = "best".into();
+    }
+    preferences.video.retain(|rule| rule.quality != "sdr");
+}
+
 impl AppSettings {
+    /// Apply the JSON fields edited by a client to the current snapshot.
+    /// Arrays are complete selections and null explicitly clears an optional value.
+    pub fn apply_patch(
+        &mut self,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> BdlResult<()> {
+        fn apply(target: &mut serde_json::Value, patch: serde_json::Value) -> BdlResult<()> {
+            match (target, patch) {
+                (serde_json::Value::Object(current), serde_json::Value::Object(changes)) => {
+                    for (name, change) in changes {
+                        let value = current.get_mut(&name).ok_or_else(|| {
+                            crate::BdlError::InvalidInput {
+                                message: format!("未知设置字段：{name}"),
+                            }
+                        })?;
+                        apply(value, change)?;
+                    }
+                }
+                (current, value) => *current = value,
+            }
+            Ok(())
+        }
+        if fields.contains_key("settings_schema_version") {
+            return Err(crate::BdlError::InvalidInput {
+                message: "设置版本由应用管理。".into(),
+            });
+        }
+        let mut snapshot = serde_json::to_value(&*self)?;
+        apply(&mut snapshot, fields.into())?;
+        *self = serde_json::from_value(snapshot)?;
+        Ok(())
+    }
+
     pub fn normalized(mut self) -> Self {
+        self.close_to_tray &= self.tray_enabled;
         // Missing nested fields retain defaults. The v1 proxy setting is migrated
         // below because an empty custom address never meant explicit direct mode.
         if self.naming_template.trim().is_empty() {
@@ -292,12 +357,18 @@ impl AppSettings {
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .map(ToOwned::to_owned);
+        self.concurrent_tasks = self.concurrent_tasks.clamp(1, MAX_CONCURRENT_DOWNLOADS);
+        self.retry_count = self.retry_count.min(5);
         self.segment_count = normalize_segment_count(self.segment_count);
         self.global_speed_limit_bytes_per_second = self
             .global_speed_limit_bytes_per_second
             .filter(|limit| *limit > 0);
 
-        if self.download_presets.is_empty() {
+        remove_sdr_preference(&mut self.quality, &mut self.media_preferences);
+        // From v5, an empty list or default is an explicit user choice.
+        if self.download_presets.is_empty()
+            && (self.settings_schema_version < 5 || !self.selected_download_preset.is_empty())
+        {
             self.download_presets = crate::workflow::builtin_presets();
             let legacy = crate::workflow::DownloadWorkflow::from_legacy(&self);
             let matching = self
@@ -311,14 +382,18 @@ impl AppSettings {
                     id: "migrated".into(),
                     name: "历史配置".into(),
                     workflow: legacy,
+                    custom_media: false,
                 });
                 "migrated".into()
             };
-        } else if self.selected_download_preset.is_empty() {
+        } else if self.settings_schema_version < 5 && self.selected_download_preset.is_empty() {
             self.selected_download_preset = self.download_presets[0].id.clone();
         }
+        self.settings_schema_version = self.settings_schema_version.max(5);
 
         for preset in &mut self.download_presets {
+            let workflow = &mut preset.workflow;
+            remove_sdr_preference(&mut workflow.quality, &mut workflow.media_preferences);
             if preset.id == "migrated" && preset.name == "原下载配置" {
                 preset.name = "历史配置".into();
             }
@@ -332,7 +407,8 @@ impl AppSettings {
         validate_template(&self.naming_template)?;
         crate::naming::validate_naming_version(self.naming_template_version)?;
         validate_naming_presets(&self.naming_presets)?;
-        if !self.download_presets.is_empty() {
+        // Before normalization, pre-v5 settings may have no preset list at all.
+        if self.settings_schema_version >= 5 || !self.download_presets.is_empty() {
             crate::workflow::validate_presets(
                 &self.download_presets,
                 &self.selected_download_preset,
@@ -568,10 +644,14 @@ mod parse_rules_tests {
     #[test]
     fn pagination_rules_default_and_validate() {
         let settings: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(settings.parse_rules.interval_seconds, 1);
+        assert_eq!(settings.parse_rules.interval_seconds, 2);
         settings.validate().unwrap();
         for interval_seconds in [0, 121] {
-            assert!(ParseRules { interval_seconds }.validate().is_err());
+            let rules = ParseRules {
+                interval_seconds,
+                ..ParseRules::default()
+            };
+            assert!(rules.validate().is_err());
         }
     }
 }

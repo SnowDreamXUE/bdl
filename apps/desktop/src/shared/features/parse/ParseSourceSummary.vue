@@ -1,40 +1,24 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, ref } from 'vue';
 import type { NormalizedSourceTree } from '../../api/dto';
-import { coverUrl } from '../../utils/coverUrl';
+import { originalTitle, contentType } from '../../utils/sourceMedia';
+import ContentTypeBadge from '../../ui/ContentTypeBadge.vue';
+import AuthorLabel from '../../ui/AuthorLabel.vue';
 import UiDialog from '../../ui/Dialog.vue';
-import { sourceKindLabels } from './parseResultTree';
+import { resultCountLabel, sourceKindLabels, sourcePartCount } from './parseResultTree';
 
-const props = defineProps<{ source: NormalizedSourceTree; wrapMetadata?: boolean; hideCount?: boolean }>();
+const props = defineProps<{ source: NormalizedSourceTree; hideCount?: boolean }>();
 const item = computed(() => props.source.groups.flatMap((group) => group.items)[0]);
 const countLabel = computed(() =>
   props.source.source.kind === 'video'
-    ? `${props.source.groups.reduce((total, group) => total + group.items.reduce((count, item) => count + item.parts.length, 0), 0)} 个分 P`
-    : `已加载 ${props.source.source.loaded_count}${props.source.source.total_count ? ' / ' + props.source.source.total_count : ''} 项`,
+    ? resultCountLabel(sourcePartCount(props.source))
+    : resultCountLabel(props.source.source.total_count ?? props.source.source.loaded_count),
 );
-const coverFailed = ref(false);
 const detailsOpen = ref(false);
-watch(
-  () => item.value?.cover_url,
-  () => {
-    coverFailed.value = false;
-  },
-);
 </script>
-
 <template>
-  <div class="parse-source-summary">
-    <span class="source-summary-artwork" aria-hidden="true">
-      <img
-        v-if="item?.cover_url && !coverFailed"
-        :src="coverUrl(item.cover_url) ?? undefined"
-        alt=""
-        referrerpolicy="no-referrer"
-        @error="coverFailed = true"
-      />
-      <UIcon v-else name="i-tabler-video" />
-    </span>
-    <div class="source-summary-copy">
+  <div class="source-summary-copy">
+    <div class="flex min-w-0 items-center gap-2">
       <UButton
         variant="link"
         color="neutral"
@@ -43,55 +27,26 @@ watch(
         :ui="{ label: 'line-clamp-2 whitespace-normal text-left' }"
         @click="detailsOpen = true"
       >
-        <span class="source-summary-title-text">{{ source.source.title }}</span>
+        <span class="source-summary-title-text">{{ originalTitle(source.source.title, contentType(source)) }}</span>
       </UButton>
-      <span class="source-summary-owner" :class="{ 'wrap-metadata': wrapMetadata }">
-        <span>{{ item?.owner_name || sourceKindLabels[source.source.kind] }}</span>
-        <template v-if="!hideCount">
-          <span v-if="!wrapMetadata"> · </span>
-          <span class="source-summary-count">{{ countLabel }}</span>
-        </template>
-      </span>
     </div>
+    <span class="source-summary-owner">
+      <ContentTypeBadge :type="contentType(source)" />
+      <AuthorLabel v-if="item?.owner_name" :name="item.owner_name" :avatar="item.owner_avatar_url" />
+      <span v-else-if="!contentType(source)">{{ sourceKindLabels[source.source.kind] }}</span>
+      <template v-if="!hideCount && contentType(source) !== '单集'">
+        <span class="source-summary-count">{{ countLabel }}</span>
+      </template>
+    </span>
   </div>
-  <UiDialog v-model="detailsOpen" title="来源详情">
-    <p class="source-detail-title">{{ source.source.title }}</p>
+  <UiDialog v-model="detailsOpen" title="来源详情" workspace-icon="i-tabler-link">
+    <p class="source-detail-title">{{ originalTitle(source.source.title, contentType(source)) }}</p>
     <p v-if="item?.owner_name">{{ item.owner_name }}</p>
     <p class="source-detail-input">{{ source.source.input }}</p>
   </UiDialog>
 </template>
 
 <style scoped>
-.parse-source-summary {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  min-width: 0;
-}
-
-.source-summary-artwork {
-  display: grid;
-  width: 6rem;
-  aspect-ratio: 16 / 9;
-  flex-shrink: 0;
-  overflow: hidden;
-  place-items: center;
-  border-radius: var(--radius-6);
-  background: var(--color-inset);
-  color: var(--color-muted);
-}
-
-.source-summary-artwork img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.source-summary-artwork > :deep(svg) {
-  width: 1.25rem;
-  height: 1.25rem;
-}
-
 .source-summary-copy {
   display: grid;
   min-width: 0;
@@ -105,7 +60,7 @@ watch(
   color: var(--color-text-strong);
   padding: 0;
   text-align: left;
-  font-size: var(--font-14);
+  font-size: var(--font-18);
   font-weight: 600;
   line-height: 1.5;
 }
@@ -119,23 +74,14 @@ watch(
 }
 
 .source-summary-owner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
   overflow: hidden;
   color: var(--color-muted);
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--font-12);
-}
-
-.source-summary-owner.wrap-metadata {
-  display: flex;
-  flex-wrap: wrap;
-  column-gap: var(--space-8);
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.wrap-metadata .source-summary-count {
-  white-space: nowrap;
 }
 
 .source-detail-title,
@@ -144,10 +90,6 @@ watch(
 }
 
 @media (width <= 600px) {
-  .source-summary-artwork {
-    width: 4.5rem;
-  }
-
   .source-summary-copy {
     gap: 0.25rem;
   }
